@@ -29,7 +29,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro,
 (benchmark, `bench/results/`), `23ef9b2` (`docs/pagetable.md`).
 VFS phase:
 - step 0 (review only, no commit): API check, picks, flags, layout agreed.
-- step 1 (commit pending at time of writing): SQLite 3.54.1 amalgamation pinned in
+- step 1 `3a8a0c7`: SQLite 3.54.1 amalgamation pinned in
   `build.zig.zon` (URL + Zig hash; zip SHA3-256 `92281c86...df28e30`, checked),
   unpacked by Zig into `zig-pkg/` (gitignored); `build.zig` `addSqlite` compiles
   `sqlite3.c` into every module that needs it (same optimize/sanitizer as the

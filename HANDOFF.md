@@ -14,7 +14,8 @@ diff needed. Transaction atomicity comes from `journal_mode=MEMORY` in the
 VFS (next task, not started).
 
 ## Current state (verified 2026-12-02)
-Zig 0.17.1, macOS 26 / Apple A18 Pro. Commits:
+Zig 0.17.1 (pinned exactly: `build.zig` rejects any other version; source of
+truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Commits:
 - `0ddd507` step 2: `src/pagetable.zig` (the overlay) + `src/pagetable_test.zig`
   (tests 1-4) + `src/counting_allocator.zig`, `build.zig`.
 

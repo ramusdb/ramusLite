@@ -1,4 +1,25 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+// The project is pinned to one exact Zig version: `minimum_zig_version` in
+// build.zig.zon is the single source, and any other compiler (older, newer or
+// a dev build) is rejected here, because Zig's std and build APIs change
+// between releases.
+comptime {
+    const zon: struct {
+        name: @EnumLiteral(),
+        version: []const u8,
+        fingerprint: u64,
+        minimum_zig_version: []const u8,
+        dependencies: struct {},
+        paths: []const []const u8,
+    } = @import("build.zig.zon");
+    const pinned = std.SemanticVersion.parse(zon.minimum_zig_version) catch unreachable;
+    if (builtin.zig_version.order(pinned) != .eq) @compileError(std.fmt.comptimePrint(
+        "ramusLite is pinned to Zig {s}, but this is Zig {s}",
+        .{ zon.minimum_zig_version, builtin.zig_version_string },
+    ));
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

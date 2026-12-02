@@ -21,7 +21,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Co
 - `9c981c7` Zig version pin.
 - `7acd53e` step 3: `Snapshot`, threads test (5), allocation test (6),
   fast/long/TSan test steps, freed-memory poisoning.
-- step 4 (see `git log`): benchmark `bench/pagetable_bench.zig`, results in
+- `0420133` step 4: benchmark `bench/pagetable_bench.zig`, results in
   `bench/results/` (JSON + log per allocator); test root moved to `src/tests.zig`
   so that importing `pagetable.zig` does not pull in the tests.
 

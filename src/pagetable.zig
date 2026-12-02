@@ -48,6 +48,20 @@
 //! and the reference the parent held to the old shared node is dropped at the very
 //! end, after all reading from the old subtree is done.
 //!
+//! ## Threads: single-owner overlays, shared snapshots
+//! An `Overlay` is single-owner: one thread at a time may call any of its methods,
+//! `fork` included (`fork` reads the root and, in Debug builds, the overlay's
+//! guard state, and in-place writes rely on `refs == 1` meaning "nobody else can
+//! reach this"). Different overlays, even ones that share structure, may be used
+//! by different threads concurrently.
+//! To fork one branch from many threads, publish it as a `Snapshot`
+//! (`Overlay.freeze`): an immutable handle whose `fork` and `get` may be called
+//! concurrently from any thread. `Snapshot.fork` is one atomic increment.
+//! `Snapshot.deinit` must not race with the snapshot's own `fork`/`get` (the
+//! caller ensures they are finished), but may race with anything done to the
+//! overlays forked from it; the last reference to a node or page may be dropped
+//! by any thread.
+//!
 //! ## Reference counts and memory ordering
 //! Each branch has a single writer; different branches run in different threads.
 //!   * retain: `fetchAdd(1, .monotonic)`. The caller already holds a reference, so
@@ -61,7 +75,9 @@
 //!     with the release decrement of a thread that just dropped the other
 //!     reference, so that thread's reads of the node happen-before our writes.
 //!     A count of 1 cannot rise concurrently: only a holder can retain, and the
-//!     only holder is the current writer.
+//!     only holder is the current writer. (A `Snapshot` retains concurrently, but
+//!     it holds a reference itself, so a node it can reach never has `refs == 1`
+//!     on any writer's exclusive path.)
 //! Reads (`get`, iteration, `diff`) touch no reference counts.
 //!
 //! ## Truncation and what `get` returns
@@ -367,6 +383,9 @@ pub const Overlay = struct {
     /// increment and no allocation. Both overlays may then be written independently
     /// (each by its own single writer, possibly in different threads).
     ///
+    /// Only the overlay's owner thread may call this (an `Overlay` is single-owner).
+    /// To fork from several threads, `freeze` the overlay into a `Snapshot`.
+    ///
     /// Takes `*Overlay` (not `*const`) because forking ends the validity of any
     /// `MutPage` of this overlay (checked in Debug builds).
     pub fn fork(self: *Overlay) Overlay {
@@ -382,6 +401,15 @@ pub const Overlay = struct {
         var child = self.*;
         child.debug = .{};
         return child;
+    }
+
+    /// An immutable snapshot of this overlay's current contents, for forking it
+    /// from several threads (see `Snapshot`). O(1), like `fork`: the snapshot holds
+    /// its own reference, so this overlay stays valid and writable (its next
+    /// write copies the path, as after `fork`). If the overlay is not needed any
+    /// more, `deinit` it after freezing.
+    pub fn freeze(self: *Overlay) Snapshot {
+        return .{ .tree = self.fork() };
     }
 
     pub fn bounds(self: *const Overlay) Bounds {
@@ -919,7 +947,9 @@ pub const Overlay = struct {
     /// Frees a node's memory without touching its children.
     fn freeNode(self: *Overlay, node: *Node) void {
         const base: [*]align(@alignOf(Node)) u8 = @ptrCast(node);
-        self.allocator.free(base[0..Node.byteSize(node.cap)]);
+        const mem = base[0..Node.byteSize(node.cap)];
+        poisonFreed(mem, @offsetOf(Node, "refs"));
+        self.allocator.free(mem);
     }
 
     fn bufferAlign(self: *const Overlay) Alignment {
@@ -937,8 +967,28 @@ pub const Overlay = struct {
     }
 
     fn freePage(self: *Overlay, page: *Page) void {
-        self.allocator.rawFree(page.data[0..self.page_size], self.bufferAlign(), @returnAddress());
+        const data = page.data[0..self.page_size];
+        poisonFreed(data, null);
+        poisonFreed(std.mem.asBytes(page), @offsetOf(Page, "refs"));
+        self.allocator.rawFree(data, self.bufferAlign(), @returnAddress());
         self.allocator.destroy(page);
+    }
+
+    /// Safety builds overwrite memory before freeing it. Besides making a use
+    /// after free visible, this plain write lets ThreadSanitizer check the
+    /// reference counts' ordering: it does not treat `free` as a conflicting
+    /// access on macOS (LIMITATIONS.md L2), so without this write a missing
+    /// release/acquire on the last drop would go unreported. Word-sized volatile
+    /// stores, because TSan there misses races with a ranged `@memset`, and the
+    /// 8-byte word holding the atomic `refs` (at `refs_offset`) is left alone.
+    fn poisonFreed(mem: []u8, refs_offset: ?usize) void {
+        if (!debug_checks) return;
+        assert(mem.len % 8 == 0 and @intFromPtr(mem.ptr) % 8 == 0);
+        const words = @as([*]volatile u64, @ptrCast(@alignCast(mem.ptr)))[0 .. mem.len / 8];
+        const skip: usize = if (refs_offset) |r| r / 8 else std.math.maxInt(usize);
+        for (words, 0..) |*w, i| {
+            if (i != skip) w.* = 0xDDDD_DDDD_DDDD_DDDD;
+        }
     }
 
     fn releasePage(self: *Overlay, page: *Page) void {
@@ -1175,6 +1225,53 @@ pub const Overlay = struct {
                 self.digestNode(h, node.child(@intCast(i)), shift - level_bits);
             }
         }
+    }
+};
+
+// --- snapshots ---------------------------------------------------------------------------
+
+/// An immutable branch that any number of threads may fork and read concurrently.
+/// Made by `Overlay.freeze`. A mutable `Overlay` is single-owner; sharing a branch
+/// across threads goes through a `Snapshot`.
+///
+/// Thread safety: `fork`, `get`, `bounds` and `overlay` (with the read-only
+/// `Overlay` methods called on its result) may run concurrently from any threads.
+/// `deinit` must happen after all of them have returned, but the overlays forked
+/// from the snapshot may outlive it and be used and released on any thread.
+pub const Snapshot = struct {
+    /// Never mutated until `deinit`, so concurrent readers need no synchronization
+    /// beyond having received the snapshot.
+    tree: Overlay,
+
+    /// A new, writable overlay with the snapshot's contents, owned by the caller.
+    /// O(1) and thread-safe: one atomic increment of the root's reference count,
+    /// no allocation.
+    pub fn fork(self: *const Snapshot) Overlay {
+        if (self.tree.root) |r| retainNode(r);
+        var child = self.tree;
+        child.debug = .{};
+        return child;
+    }
+
+    pub fn get(self: *const Snapshot, pgno: Pgno) Lookup {
+        return self.tree.get(pgno);
+    }
+
+    pub fn bounds(self: *const Snapshot) Bounds {
+        return self.tree.bounds();
+    }
+
+    /// The snapshot as a read-only overlay, for `Overlay.diff`, `iterate`,
+    /// `stats` and `verify`. Never call a mutating method through a cast of it.
+    pub fn overlay(self: *const Snapshot) *const Overlay {
+        return &self.tree;
+    }
+
+    /// Drops the snapshot's reference. Must not race with this snapshot's own
+    /// methods; overlays forked from it stay valid.
+    pub fn deinit(self: *Snapshot) void {
+        self.tree.deinit();
+        self.* = undefined;
     }
 };
 

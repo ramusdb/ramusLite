@@ -18,11 +18,19 @@ Zig 0.17.1 (pinned exactly: `build.zig` rejects any other version; source of
 truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Commits:
 - `0ddd507` step 2: `src/pagetable.zig` (the overlay) + `src/pagetable_test.zig`
   (tests 1-4) + `src/counting_allocator.zig`, `build.zig`.
+- `9c981c7` Zig version pin.
+- step 3 (see `git log`): `Snapshot`, threads test (5), allocation test (6),
+  fast/long/TSan test steps, freed-memory poisoning.
 
-`zig build test` passes (14 tests, ~45 s Debug). Also passed:
-`-Doptimize=ReleaseSafe -Dseeds=300 -Dops=3000`, and `zig build test --fuzz=20K`.
-Four injected bugs (no COW, forgotten `base_limit`, page leak, truncate
-dropping a child) were each caught by the suite.
+Build steps (all verified passing):
+- `zig build test`: fast suite, 17 tests, ~5-7 s run in Debug (model test 4 seeds x 300 ops).
+- `zig build test-long`: model test 40 x 2500, threads test at full size (~3 min Debug).
+- `zig build test-tsan`: `threads:` tests under ThreadSanitizer, always Debug,
+  libc malloc, 20 rounds, ~7 s. Gaps and workarounds: `LIMITATIONS.md` L2.
+- `zig build test --fuzz=20K` works (step 2).
+Injected bugs caught: step 2's four (no COW, forgotten `base_limit`, page leak,
+truncate dropping a child); step 3's three under TSan (non-atomic increment in
+`Snapshot.fork`; relaxed last drop; relaxed uniqueness check).
 
 ## Design decisions (agreed with the user)
 - Radix tree, 64-way (`bitmap: u64` + dense children), dynamic height via root
@@ -40,16 +48,21 @@ dropping a child) were each caught by the suite.
 - `fork` takes `*Overlay`; `getMut` returns `MutPage` (`created`, `prior`,
   Debug generation check `checkMut`, fork-time checksum of the last borrowed page).
 - Every mutation: read-only walk, all allocations, infallible apply (OOM-atomic).
+- Threads (step 3, user's request): an `Overlay` is single-owner (one thread at
+  a time, `fork` included). Cross-thread sharing goes through
+  `Overlay.freeze() -> Snapshot` (retains the root; the overlay stays usable).
+  `Snapshot.fork` (one atomic increment), `get`, `bounds`, `overlay` are
+  thread-safe; `Snapshot.deinit` must not race with the snapshot's own methods;
+  forks outlive it. Not enforced at runtime (L13).
+- Safety builds poison freed nodes/pages (L14), which is also what lets TSan
+  on macOS see release-ordering bugs (L2).
 
-See `LIMITATIONS.md` (L1-L12) for known limitations.
+See `LIMITATIONS.md` (L1-L14) for known limitations.
 
 ## Agreed next steps (from the task)
-3. Multithreaded test (N threads fork a shared base and write their own
-   branches; isolation at the end; run under TSan if available, L2) and an
-   allocation-counting test (second write to the same page allocates nothing).
 4. Benchmark exe (ReleaseFast, fast allocator printed with results; 262144
    pages; fork, first/repeat write, get hit/miss, memory per fork after k
    writes, diff; `AutoHashMap` full-copy comparison; print zig version/CPU/OS).
 5. `docs/pagetable.md`: node structure, ownership/COW rules, memory ordering,
-   benchmark numbers.
-Then: the VFS itself (separate task).
+   threads/`Snapshot` rules, benchmark numbers.
+Then: the VFS itself (separate task). Each step waits for the user's OK.

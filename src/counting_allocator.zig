@@ -29,6 +29,10 @@ pub fn allocCount(self: *const Counting) usize {
     return self.allocs.load(.monotonic);
 }
 
+pub fn freeCount(self: *const Counting) usize {
+    return self.frees.load(.monotonic);
+}
+
 pub fn liveAllocs(self: *const Counting) usize {
     return self.allocs.load(.monotonic) - self.frees.load(.monotonic);
 }

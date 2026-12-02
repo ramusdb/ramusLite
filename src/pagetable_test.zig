@@ -20,6 +20,19 @@
 //! 4. Boundaries: pgno 1, 2^18, 2^24, 4294967294, height growth and lowering,
 //!    truncate to 0, truncate then extend, diff of identical branches, diff after
 //!    truncate. Plus allocation-failure atomicity.
+//! 5. Threads: 8 threads fork one `Snapshot` concurrently and write their own
+//!    branches while the original overlay's owner keeps writing it; the snapshot
+//!    and the original are released while the forks live, and the forks are
+//!    read and released concurrently, so the last drops happen on other threads
+//!    than the allocations. `zig build test-tsan` runs it under ThreadSanitizer
+//!    (libc malloc, 20 rounds; see LIMITATIONS.md L2).
+//! 6. Allocation counting: a repeated write to the same page of the same branch
+//!    allocates and frees nothing; the first write after a fork allocates
+//!    exactly one node per level plus the page.
+//!
+//! `zig build test` is the fast suite (a few seconds); `zig build test-long`
+//! runs the model test with 40 seeds x 2500 operations and the threads test at
+//! full size.
 
 const std = @import("std");
 const testing = std.testing;
@@ -1003,4 +1016,347 @@ test "fork is O(1): no allocation" {
     for (&forks) |*f| f.* = ov.fork();
     try testing.expectEqual(n, counting.allocCount());
     for (&forks) |*f| f.deinit();
+}
+
+// --- snapshots ---------------------------------------------------------------------------
+
+test "snapshot: freeze, fork from it, outlive the overlay it came from" {
+    const gpa = testing.allocator;
+    var counting: Counting = .init(gpa);
+    var ov = try Overlay.init(counting.allocator(), ps_small, 100);
+    for (1..50) |p| try ov.put(@intCast(p), &pageOf(@intCast(p)));
+
+    var snap = ov.freeze();
+    // The overlay stays writable; the snapshot keeps the contents at freeze time.
+    try ov.put(10, &pageOf(1010));
+    try ov.truncate(20);
+    try expectPage(snap.overlay(), 10, 10);
+    try testing.expectEqual(@as(u32, 100), snap.bounds().page_count);
+    try testing.expect(snap.get(60) == .base);
+    try expectPage(&ov, 10, 1010);
+    try expectKind(&ov, 30, .eof);
+
+    // Forking a snapshot allocates nothing.
+    const n = counting.allocCount();
+    var a = snap.fork();
+    var b = snap.fork();
+    try testing.expectEqual(n, counting.allocCount());
+    try a.put(10, &pageOf(2010));
+    try expectPage(&b, 10, 10);
+    try expectPage(snap.overlay(), 10, 10);
+
+    // Release the overlay and the snapshot first; the forks keep the shared tree.
+    ov.deinit();
+    snap.deinit();
+    try expectVerified(gpa, &.{ &a, &b });
+    try expectPage(&a, 10, 2010);
+    try expectPage(&b, 10, 10);
+    try expectPage(&b, 49, 49);
+    a.deinit();
+    b.deinit();
+    try testing.expectEqual(@as(usize, 0), counting.liveBytes());
+}
+
+// --- threads -----------------------------------------------------------------------------
+//
+// N threads fork one Snapshot concurrently and write their own branches while the
+// owner of the original overlay keeps writing it. Then the snapshot and the
+// original overlay are released on the main thread while the forks are alive, so
+// the shared nodes and pages allocated by the main thread are freed by worker
+// threads (whichever drops the last reference). Run under ThreadSanitizer by
+// `zig build test-tsan` (LIMITATIONS.md L2).
+
+const mt = struct {
+    const long = test_options.long;
+    const threads = 8;
+    const forks_per_thread = 4;
+    const base_pages: u32 = 4000;
+    /// Pages the original overlay holds: 1...held_pages and one far page, so
+    /// the tree has 4 levels.
+    const held_pages: u32 = if (long) 1500 else 200;
+    const far_page: u32 = 300_000;
+    const writes_per_phase = if (long) 400 else 60;
+
+    const Shared = struct {
+        gpa: Allocator,
+        snap: *const pt.Snapshot,
+        base_model: *const Model,
+        start: std.atomic.Value(u32) = .init(0),
+        /// Number of workers that finished a phase.
+        arrived: std.atomic.Value(u32) = .init(0),
+        /// Set by the main thread to let workers enter the next phase.
+        phase: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        /// Each worker's live forks and their models, inspected by the main
+        /// thread while all workers wait.
+        forks: [threads][forks_per_thread]?Overlay = @splat(@splat(null)),
+        models: [threads][forks_per_thread]?Model = @splat(@splat(null)),
+    };
+
+    fn waitUntil(v: *const std.atomic.Value(u32), target: u32) void {
+        while (v.load(.acquire) < target) std.Thread.yield() catch {};
+    }
+
+    fn record(sh: *Shared, t: usize, result: anyerror!void) void {
+        result catch |err| {
+            std.debug.print("thread {d}: {t}\n", .{ t, err });
+            sh.failed.store(true, .monotonic);
+        };
+    }
+
+    fn worker(sh: *Shared, t: usize) void {
+        waitUntil(&sh.start, 1);
+        record(sh, t, forkAndWrite(sh, t));
+        _ = sh.arrived.fetchAdd(1, .release);
+        // Main releases the snapshot and the original overlay.
+        waitUntil(&sh.phase, 1);
+        if (!sh.failed.load(.monotonic)) record(sh, t, writeAndRelease(sh, t));
+        _ = sh.arrived.fetchAdd(1, .release);
+        // Main verifies all live forks. Then every worker reads its forks once
+        // more and releases them at once, concurrently with the others: nothing
+        // but the reference counts' release/acquire ordering makes one thread's
+        // reads of a shared node happen before another thread frees it (with
+        // std.testing.allocator its mutex would, hence libc malloc under TSan).
+        waitUntil(&sh.phase, 2);
+        if (!sh.failed.load(.monotonic)) {
+            for (&sh.forks[t], &sh.models[t]) |*f, *m| {
+                if (f.*) |*ov| record(sh, t, expectMatches(sh.gpa, ov, &m.*.?));
+            }
+        }
+        for (&sh.forks[t], &sh.models[t]) |*f, *m| {
+            if (f.*) |*ov| ov.deinit();
+            if (m.*) |*mm| mm.deinit();
+            f.* = null;
+            m.* = null;
+        }
+    }
+
+    fn forkAndWrite(sh: *Shared, t: usize) !void {
+        var prng: std.Random.DefaultPrng = .init(0x7468_7265_6164 + t);
+        const r = prng.random();
+        for (0..forks_per_thread) |i| {
+            sh.forks[t][i] = sh.snap.fork();
+            sh.models[t][i] = try sh.base_model.clone();
+        }
+        for (0..writes_per_phase) |k| {
+            const i = r.uintLessThan(usize, forks_per_thread);
+            try writeOne(sh, r, &sh.forks[t][i].?, &sh.models[t][i].?, tag(t, i, k));
+            // Concurrent reads of the snapshot see the frozen base.
+            const p = 1 + r.uintLessThan(u32, base_pages);
+            if (!sh.snap.get(p).eql(sh.base_model.view(p))) return error.SnapshotChanged;
+        }
+        for (&sh.forks[t], &sh.models[t]) |*f, *m| try expectMatches(sh.gpa, &f.*.?, &m.*.?);
+    }
+
+    fn writeAndRelease(sh: *Shared, t: usize) !void {
+        var prng: std.Random.DefaultPrng = .init(0x7365_636f_6e64 + t);
+        const r = prng.random();
+        for (0..writes_per_phase) |k| {
+            const i = r.uintLessThan(usize, forks_per_thread);
+            try writeOne(sh, r, &sh.forks[t][i].?, &sh.models[t][i].?, tag(t, i, 1000 + k));
+        }
+        // Release half of the forks now: nodes and pages shared with other
+        // threads' forks are freed by whichever thread drops the last reference.
+        for (0..forks_per_thread / 2) |i| {
+            sh.forks[t][i].?.deinit();
+            sh.forks[t][i] = null;
+            sh.models[t][i].?.deinit();
+            sh.models[t][i] = null;
+        }
+        for (forks_per_thread / 2..forks_per_thread) |i| try expectMatches(sh.gpa, &sh.forks[t][i].?, &sh.models[t][i].?);
+    }
+
+    fn tag(t: usize, i: usize, k: usize) u32 {
+        return @intCast((t << 24) | (i << 16) | k);
+    }
+
+    fn writeOne(sh: *Shared, r: std.Random, ov: *Overlay, m: *Model, val: u32) !void {
+        _ = sh;
+        const roll = r.uintLessThan(u32, 100);
+        const p: u32 = if (roll < 5) far_page + r.uintLessThan(u32, 100) else 1 + r.uintLessThan(u32, held_pages + 500);
+        if (roll < 50) {
+            const buf = pageOf(val);
+            try ov.put(p, &buf);
+            try m.put(p, &buf);
+        } else if (roll < 97) {
+            var want: [ps_small]u8 = undefined;
+            switch (m.view(p)) {
+                .page => |d| @memcpy(&want, d),
+                .base => baseContent(p, &want),
+                .zero, .eof => @memset(&want, 0),
+            }
+            const mp = try ov.getMut(p);
+            if (mp.created) switch (mp.prior.?) {
+                .base => baseContent(p, mp.data),
+                .zero, .eof => @memset(mp.data, 0),
+            };
+            modify(mp.data, val);
+            modify(&want, val);
+            try m.put(p, &want);
+        } else {
+            const n = r.uintLessThan(u32, held_pages + 600);
+            try ov.truncate(n);
+            try m.truncate(n);
+        }
+    }
+
+    fn expectMatches(gpa: Allocator, ov: *const Overlay, m: *const Model) !void {
+        try testing.expectEqual(m.page_count, ov.page_count);
+        try testing.expectEqual(m.base_limit, ov.base_limit);
+        const keys = try m.sortedKeys(gpa);
+        defer gpa.free(keys);
+        var it = ov.iterate();
+        for (keys) |k| {
+            const e = it.next() orelse return error.MissingPage;
+            try testing.expectEqual(k, e.pgno);
+            try testing.expectEqualSlices(u8, m.pages.get(k).?, e.data);
+        }
+        try testing.expect(it.next() == null);
+    }
+};
+
+test "threads: concurrent forks of one snapshot, released on other threads" {
+    // Under TSan: libc malloc, which adds no happens-before edges between the
+    // threads (std.testing.allocator's mutex would hide missing ordering in the
+    // reference counts), and more rounds for more interleavings. Leaks are
+    // still checked through `counting`.
+    const gpa = if (test_options.tsan) std.heap.c_allocator else testing.allocator;
+    const rounds: usize = if (test_options.tsan) 20 else 1;
+    for (0..rounds) |_| try mtRound(gpa);
+}
+
+fn mtRound(gpa: Allocator) !void {
+    var counting: Counting = .init(gpa);
+    const alloc = counting.allocator();
+
+    var base = try Overlay.init(alloc, ps_small, mt.base_pages);
+    var base_model: Model = .init(gpa, mt.base_pages);
+    defer base_model.deinit();
+    for (1..mt.held_pages + 1) |p| {
+        const buf = pageOf(@intCast(p));
+        try base.put(@intCast(p), &buf);
+        try base_model.put(@intCast(p), &buf);
+    }
+    try base.put(mt.far_page, &pageOf(mt.far_page));
+    try base_model.put(mt.far_page, &pageOf(mt.far_page));
+    try testing.expectEqual(@as(u32, 4), base.stats().height);
+
+    var snap = base.freeze();
+    var sh: mt.Shared = .{ .gpa = gpa, .snap = &snap, .base_model = &base_model };
+    var handles: [mt.threads]std.Thread = undefined;
+    for (&handles, 0..) |*h, t| h.* = try std.Thread.spawn(.{}, mt.worker, .{ &sh, t });
+    sh.start.store(1, .release);
+
+    // Meanwhile the owner of the original overlay keeps writing it: path copies
+    // that read nodes the workers are forking.
+    var owner_model = try base_model.clone();
+    defer owner_model.deinit();
+    for (0..mt.writes_per_phase) |k| {
+        const p: u32 = @intCast(1 + (k * 7) % mt.held_pages);
+        const buf = pageOf(@intCast(50_000 + k));
+        try base.put(p, &buf);
+        try owner_model.put(p, &buf);
+    }
+    try mt.expectMatches(gpa, &base, &owner_model);
+    mt.waitUntil(&sh.arrived, mt.threads);
+    try testing.expect(!sh.failed.load(.monotonic));
+    try mt.expectMatches(gpa, snap.overlay(), &base_model);
+
+    // Release the snapshot and the original overlay while the forks are alive.
+    snap.deinit();
+    base.deinit();
+    sh.phase.store(1, .release);
+    mt.waitUntil(&sh.arrived, 2 * mt.threads);
+
+    // All workers wait: check isolation and the whole structure.
+    var live: [mt.threads * mt.forks_per_thread]*const Overlay = undefined;
+    var n: usize = 0;
+    for (&sh.forks, &sh.models) |*fs, *ms| {
+        for (fs, ms) |*f, *m| {
+            if (f.*) |*ov| {
+                try mt.expectMatches(gpa, ov, &m.*.?);
+                live[n] = ov;
+                n += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, mt.threads * mt.forks_per_thread / 2), n);
+    const report = try pt.verify(gpa, live[0..n]);
+    try testing.expectEqual(counting.liveBytes(), report.reachable_bytes);
+
+    sh.phase.store(2, .release);
+    for (handles) |h| h.join();
+    try testing.expect(!sh.failed.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), counting.liveBytes());
+}
+
+// --- allocation counting -------------------------------------------------------------------
+
+test "allocations: a repeated write to the same page allocates and frees nothing" {
+    const gpa = testing.allocator;
+    var counting: Counting = .init(gpa);
+    var ov = try Overlay.init(counting.allocator(), ps_small, 10_000);
+    defer ov.deinit();
+    for (1..3000) |p| try ov.put(@intCast(p), &pageOf(@intCast(p)));
+    try ov.put(300_000, &pageOf(7));
+    const height = ov.stats().height;
+    try testing.expectEqual(@as(u32, 4), height);
+
+    const Probe = struct {
+        c: *Counting,
+        allocs: usize,
+        frees: usize,
+        fn take(c: *Counting) @This() {
+            return .{ .c = c, .allocs = c.allocCount(), .frees = c.freeCount() };
+        }
+        fn expectSince(p: @This(), allocs: usize, frees: usize) !void {
+            try testing.expectEqual(allocs, p.c.allocCount() - p.allocs);
+            try testing.expectEqual(frees, p.c.freeCount() - p.frees);
+        }
+    };
+
+    // An exclusive overlay: put and getMut of a held page allocate nothing.
+    var probe = Probe.take(&counting);
+    try ov.put(1234, &pageOf(1));
+    try ov.put(1234, &pageOf(2));
+    const m = try ov.getMut(1234);
+    modify(m.data, 3);
+    _ = try ov.getMut(1234);
+    try probe.expectSince(0, 0);
+
+    // After a fork (overlay or snapshot) the first write copies the path: one
+    // node per level plus the page (header and buffer); the second write to the
+    // same page allocates nothing, in both branches.
+    inline for (.{ "fork", "snapshot" }) |how| {
+        var snap: ?pt.Snapshot = null;
+        var f = if (comptime std.mem.eql(u8, how, "fork")) ov.fork() else blk: {
+            snap = ov.freeze();
+            break :blk snap.?.fork();
+        };
+        defer f.deinit();
+        defer if (snap) |*s| s.deinit();
+
+        probe = Probe.take(&counting);
+        try f.put(1234, &pageOf(4));
+        try probe.expectSince(height + 2, 0);
+        probe = Probe.take(&counting);
+        try f.put(1234, &pageOf(5));
+        _ = try f.getMut(1234);
+        try probe.expectSince(0, 0);
+
+        // The other branch (the original overlay), with getMut. After a plain
+        // fork, the fork's path copy dropped its reference to the old path, so
+        // the overlay owns it exclusively again and writes in place. A live
+        // snapshot still holds the old path, so the overlay copies it too.
+        probe = Probe.take(&counting);
+        const m1 = try ov.getMut(1234);
+        try probe.expectSince(if (snap == null) 0 else height + 2, 0);
+        probe = Probe.take(&counting);
+        const m2 = try ov.getMut(1234);
+        try ov.put(1234, &pageOf(6));
+        try probe.expectSince(0, 0);
+        try testing.expectEqual(m1.data.ptr, m2.data.ptr);
+        try expectPage(&f, 1234, 5);
+        try expectPage(&ov, 1234, 6);
+    }
 }

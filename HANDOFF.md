@@ -19,7 +19,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Co
 - `0ddd507` step 2: `src/pagetable.zig` (the overlay) + `src/pagetable_test.zig`
   (tests 1-4) + `src/counting_allocator.zig`, `build.zig`.
 - `9c981c7` Zig version pin.
-- step 3 (see `git log`): `Snapshot`, threads test (5), allocation test (6),
+- `7acd53e` step 3: `Snapshot`, threads test (5), allocation test (6),
   fast/long/TSan test steps, freed-memory poisoning.
 
 Build steps (all verified passing):

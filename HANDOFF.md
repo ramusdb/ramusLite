@@ -24,7 +24,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Co
 - `0420133` step 4: benchmark `bench/pagetable_bench.zig`, results in
   `bench/results/` (JSON + log per allocator); test root moved to `src/tests.zig`
   so that importing `pagetable.zig` does not pull in the tests.
-- step 5 (see `git log`): `docs/pagetable.md`, the module's reference
+- `23ef9b2` step 5: `docs/pagetable.md`, the module's reference
   documentation (structure, COW, threading, memory ordering, OOM, benchmark
   summary). The page table phase (steps 1-5) is complete.
 

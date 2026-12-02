@@ -11,7 +11,7 @@ comptime {
         version: []const u8,
         fingerprint: u64,
         minimum_zig_version: []const u8,
-        dependencies: struct {},
+        dependencies: struct { sqlite: struct { url: []const u8, hash: []const u8 } },
         paths: []const []const u8,
     } = @import("build.zig.zon");
     const pinned = std.SemanticVersion.parse(zon.minimum_zig_version) catch unreachable;
@@ -39,7 +39,30 @@ pub fn build(b: *std.Build) void {
         .seeds = seeds orelse 4,
         .ops = ops orelse 300,
     });
-    b.step("test", "Run the fast test suite (a few seconds)").dependOn(&fast.step);
+    const test_step = b.step("test", "Run the fast test suite");
+    test_step.dependOn(&fast.step);
+
+    // libramus.a: the VFS, the C API and our SQLite build in one static library,
+    // installed with include/ramus.h and the matching sqlite3.h.
+    const lib = addLib(b, target, optimize);
+    const lib_install = b.addInstallArtifact(lib, .{});
+    b.step("lib", "Build zig-out/lib/libramus.a with zig-out/include/{ramus,sqlite3}.h").dependOn(&lib_install.step);
+    b.getInstallStep().dependOn(&lib_install.step);
+
+    // The C ABI as a C program sees it: tests/c_api_test.c includes ramus.h,
+    // compiles as strict C99 and links libramus.a. Part of `zig build test`.
+    const capi_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    capi_mod.addCSourceFile(.{
+        .file = b.path("tests/c_api_test.c"),
+        .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Wpedantic", "-Werror" },
+    });
+    capi_mod.addIncludePath(b.path("include"));
+    capi_mod.addIncludePath(sqliteDir(b));
+    capi_mod.linkLibrary(lib);
+    const capi_exe = b.addExecutable(.{ .name = "c_api_test", .root_module = capi_mod });
+    const capi_run = b.addRunArtifact(capi_exe);
+    capi_run.expectExitCode(0);
+    test_step.dependOn(&capi_run.step);
 
     const long = addTests(b, .{
         .target = target,
@@ -122,20 +145,81 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     options.addOption(?u64, "seed", cfg.seed);
     options.addOption(u64, "seeds", cfg.seeds);
     options.addOption(usize, "ops", cfg.ops);
+    // Debug test builds compile SQLite with SQLITE_DEBUG: its internal asserts
+    // then check how SQLite uses our VFS. Never in the library or the benchmark.
+    const sqlite_debug = cfg.optimize == .debug;
+    options.addOption(bool, "sqlite_debug", sqlite_debug);
     const module = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = cfg.target,
         .optimize = cfg.optimize,
         .sanitize_thread = cfg.sanitize_thread,
-        // Under TSan the threads test allocates with libc malloc: TSan intercepts
-        // it without adding synchronization, whereas std.testing.allocator's
-        // mutex would create happens-before edges that hide ordering bugs.
-        .link_libc = if (cfg.sanitize_thread) true else null,
+        // libc is needed by SQLite. Under TSan the page table's threads test also
+        // allocates with libc malloc: TSan intercepts it without adding
+        // synchronization, whereas std.testing.allocator's mutex would create
+        // happens-before edges that hide ordering bugs.
+        .link_libc = true,
     });
+    addSqlite(b, module, sqlite_debug);
     module.addOptions("test_options", options);
     const tests = b.addTest(.{ .root_module = module, .filters = cfg.filters });
     const run = b.addRunArtifact(tests);
     // A TSan report does not change the test's exit status by itself.
     if (cfg.sanitize_thread) run.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1");
     return run;
+}
+
+// --- SQLite --------------------------------------------------------------------------
+
+/// Compile-time options of our SQLite build (docs/vfs.md). Every binary of the
+/// project (library, tests, benchmark) uses this list, so the `unix`-VFS
+/// baselines and the `ramus` VFS always run on the same SQLite. Only
+/// `SQLITE_DEBUG` is added in Debug test builds.
+const sqlite_flags = [_][]const u8{
+    "-DSQLITE_THREADSAFE=2",
+    "-DSQLITE_ENABLE_DBSTAT_VTAB",
+    "-DSQLITE_DEFAULT_MEMSTATUS=0",
+    "-DSQLITE_DQS=0",
+    "-DSQLITE_OMIT_SHARED_CACHE",
+    // Registers the "ramus" VFS (not as the default) at the end of every
+    // sqlite3_initialize(); defined in src/vfs.zig.
+    "-DSQLITE_EXTRA_INIT=ramus_extra_init",
+};
+
+/// The amalgamation directory (sqlite3.c, sqlite3.h): the `sqlite` dependency
+/// pinned in build.zig.zon.
+fn sqliteDir(b: *std.Build) std.Build.LazyPath {
+    return b.dependency("sqlite", .{}).path("");
+}
+
+/// Adds our SQLite build and its Zig bindings (import "sqlite_c") to `module`,
+/// in the module's optimization mode and sanitizer settings. The module must
+/// link libc.
+fn addSqlite(b: *std.Build, module: *std.Build.Module, sqlite_debug: bool) void {
+    const dir = sqliteDir(b);
+    module.addCSourceFile(.{
+        .file = dir.path(b, "sqlite3.c"),
+        .flags = if (sqlite_debug) &(sqlite_flags ++ [_][]const u8{"-DSQLITE_DEBUG"}) else &sqlite_flags,
+    });
+    module.addIncludePath(dir);
+    const bindings = b.addTranslateC(.{
+        .root_source_file = dir.path(b, "sqlite3.h"),
+        .target = module.resolved_target.?,
+        .optimize = module.optimize.?,
+    });
+    module.addImport("sqlite_c", bindings.createModule());
+}
+
+fn addLib(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addSqlite(b, module, false);
+    const lib = b.addLibrary(.{ .name = "ramus", .root_module = module });
+    lib.installHeader(b.path("include/ramus.h"), "ramus.h");
+    lib.installHeader(sqliteDir(b).path(b, "sqlite3.h"), "sqlite3.h");
+    return lib;
 }

@@ -1,2 +1,8 @@
 .zig-cache/
 zig-out/
+# Dependencies unpacked by the Zig 0.17 package manager (build.zig.zon pins them).
+zig-pkg/
+
+bird_data/
+# Copies of benchmark databases (step 6).
+bench/data/

@@ -22,6 +22,7 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L15 | Concurrent `Snapshot.fork` contends on the root reference count | open (accepted for now; revisit if VFS profile shows it) |
 | L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (keep 64-way; remedy is flattening) |
 | L17 | Benchmark measurement caveats (timer, RSS, sample counts) | accepted |
+| L18 | No BIRD database near 1 GB; end-to-end benchmark tops out at 598 MB | accepted |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -187,6 +188,22 @@ again; not a smaller fan-out. Stays open until flattening exists.
   Before any of these numbers is quoted externally, rerun those rows with more
   samples (more forks per configuration).
 
+## L18. No BIRD database near 1 GB
+The data available for the end-to-end benchmark is the BIRD **dev** set
+(`bird_data/dev_20240627/`, 11 databases, gitignored). The largest is
+`european_football_2` at 597.8 MB (1 KiB pages, 583745 pages); nothing is near
+1 GB or larger. Picked for the benchmark (user, 2026-12-03): `superhero`
+(0.2 MB, smallest), `formula_1` (22.4 MB, median), `codebase_community`
+(481.4 MB, 4 KiB pages) and `european_football_2` (597.8 MB, largest and
+closest to 1 GB; it also stands in for the "closest to 1 GB" sensitivity runs).
+Consequences: end-to-end numbers cover bases up to 0.6 GB only; any statement
+about multi-GB bases is an extrapolation and must be labeled as one. A base
+larger than 1 GiB (lock-byte page at offset 2^30) is exercised only by the
+generated fixture in `test-long` (step 2), not benchmarked. Options if it
+matters: the BIRD train set, or a generated multi-GB database with generated
+queries. `card_games` (261.8 MB) is in WAL format (header bytes 18-19 = 2); a
+copy of it serves as the real-world fixture for the "reject a WAL base" test.
+
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
 * 2026-12-02, step 3 (threads and allocation tests): L2 changed (TSan works
@@ -198,3 +215,5 @@ again; not a smaller fan-out. Stays open until flattening exists.
 * 2026-12-03, step 4 review: L15 accepted for now (revisit if the VFS profile
   shows fork), L16 kept 64-way with flattening as the remedy, L17 notes the
   rerun needed before quoting the per-write rows. Step 5: no new entries.
+* 2026-12-03, VFS step 1 (SQLite 3.54.1 build, "ramus" VFS registration, C API
+  skeleton, test 1): L18 (no BIRD database near 1 GB) added.

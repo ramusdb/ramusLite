@@ -24,6 +24,9 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro. Co
 - `0420133` step 4: benchmark `bench/pagetable_bench.zig`, results in
   `bench/results/` (JSON + log per allocator); test root moved to `src/tests.zig`
   so that importing `pagetable.zig` does not pull in the tests.
+- step 5 (see `git log`): `docs/pagetable.md`, the module's reference
+  documentation (structure, COW, threading, memory ordering, OOM, benchmark
+  summary). The page table phase (steps 1-5) is complete.
 
 Build steps (all verified passing):
 - `zig build test`: fast suite, 17 tests, ~5-7 s run in Debug (model test 4 seeds x 300 ops).
@@ -66,6 +69,8 @@ truncate dropping a child); step 3's three under TSan (non-atomic increment in
 See `LIMITATIONS.md` (L1-L17) for known limitations.
 
 ## Benchmark summary (step 4, macOS arm64; Linux re-run pending, L3)
+Page-table microbenchmarks only, not end-to-end fork cost (VFS + SQLite
+connection setup come on top). Full tables: `docs/pagetable.md`.
 Database 262144 x 4 KiB pages. Medians, c_allocator / smp_allocator similar.
 - fork: 1.7 ns (tree root) / 0.6 ns (empty overlay); 1000 forks ~1.8 us.
 - memory per fork, realistic (empty overlay, base in file): k x 4112 B plus
@@ -77,10 +82,16 @@ Database 262144 x 4 KiB pages. Medians, c_allocator / smp_allocator similar.
   100k forks take longer in total on 4-8 threads than on 1 (L15).
 - Baselines: AutoHashMap clone of 262144 entries 2.2-2.4 ms and 6.8 MB;
   memcpy of 1 GiB 44 ms (fresh target 43 / 67 ms).
-Open questions for the user: L15 and L16 options (accept vs change).
+Decisions on the numbers (user, 2026-12-03):
+- L15 accepted as is (no `forkMany`, no per-thread roots); revisit only if the
+  end-to-end VFS benchmark shows fork in the profile.
+- L16: keep 64-way nodes; the remedy for a branch that rewrote most of the
+  database is flattening (export the branch into a new base file, a planned
+  feature), not a smaller fan-out.
+- L17: rerun the "k distinct puts into a fresh fork" rows with more samples
+  before quoting them externally.
 
-## Agreed next steps (from the task)
-4. Done, waiting for the user's review of the numbers and of L15/L16.
-5. `docs/pagetable.md`: node structure, ownership/COW rules, memory ordering,
-   threads/`Snapshot` rules, benchmark numbers.
-Then: the VFS itself (separate task). Each step waits for the user's OK.
+## Next
+No task agreed yet. The user said the next task (the VFS) will come as a
+separate prompt. Known follow-ups recorded elsewhere: Linux re-run of the
+benchmark and TSan (L2, L3), flattening (L16).

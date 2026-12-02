@@ -19,8 +19,8 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L12 | `get` / iterator slices are not lifetime-checked | open |
 | L13 | Single-owner `Overlay` and `Snapshot` rules are not enforced | open |
 | L14 | Freed memory is poisoned in safety builds | accepted |
-| L15 | Concurrent `Snapshot.fork` contends on the root reference count | open (proposal pending) |
-| L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (proposal pending) |
+| L15 | Concurrent `Snapshot.fork` contends on the root reference count | open (accepted for now; revisit if VFS profile shows it) |
+| L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (keep 64-way; remedy is flattening) |
 | L17 | Benchmark measurement caveats (timer, RSS, sample counts) | accepted |
 
 ## L1. Fuzzing on macOS
@@ -153,6 +153,9 @@ cores on every fork; releasing forks concurrently behaves the same way.
 In absolute terms 1000 forks from 8 threads take 34 us. Whether this matters
 depends on the VFS fork rate; options (not implemented): batch retain
 (`Snapshot.forkMany`), per-thread replicas of the snapshot root, or accept.
+Decision (2026-12-03, user): accepted as is, because 34 us for 1000 forks is
+negligible next to opening a SQLite connection. No `forkMany`, no per-thread
+roots. Revisit only if the end-to-end VFS benchmark shows fork in the profile.
 
 ## L16. 64-way path copies are costly for sparse writes into a loaded tree
 A write that copies a path copies every node on it with its whole child array:
@@ -165,6 +168,11 @@ In the realistic `empty` scenario (base pages in the file) node bytes are 0.2-1.
 of page bytes for every k and pattern. Options (not implemented): accept; a
 smaller fanout (32-way: 4 levels x 272 B; 16-way: 5 x 144 B, at one or two more
 pointer hops per lookup).
+Decision (2026-12-03, user): keep 64-way, because SQLite-like clustered writes
+cost 0.3% and the realistic case 0.2-1.7%. The intended remedy for a branch that
+has rewritten most of the database is flattening: exporting the branch into a
+new base file (a planned feature), so its forks start from an empty overlay
+again; not a smaller fan-out. Stays open until flattening exists.
 
 ## L17. Benchmark measurement caveats
 * macOS timer (`Io.Timestamp` with `.awake`) ticks in ~41.7 ns steps; rows with
@@ -176,6 +184,8 @@ pointer hops per lookup).
   uniform k=1000`: 4.25-4.53 MB RSS vs 4.62 MB logical). Quote logical bytes.
 * "k distinct puts into a fresh fork" has 32 samples (one per fork) and moves
   by up to ~2x between runs; other medians agree within 10% between two runs.
+  Before any of these numbers is quoted externally, rerun those rows with more
+  samples (more forks per configuration).
 
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
@@ -185,3 +195,6 @@ pointer hops per lookup).
 * 2026-12-03, step 4 (benchmark): L3 updated (macOS numbers recorded, Linux
   pending), L10 closed (measured), L15 (root refcount contention), L16 (64-way
   path copy overhead on loaded trees) and L17 (measurement caveats) added.
+* 2026-12-03, step 4 review: L15 accepted for now (revisit if the VFS profile
+  shows fork), L16 kept 64-way with flattening as the remedy, L17 notes the
+  rerun needed before quoting the per-write rows. Step 5: no new entries.

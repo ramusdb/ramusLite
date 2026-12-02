@@ -1,0 +1,13 @@
+.{
+    .name = .ramuslite,
+    .version = "0.0.0",
+    .fingerprint = 0x6b9ce5a12a93b1bf,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "bench",
+    },
+}

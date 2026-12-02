@@ -1,0 +1,100 @@
+pagetable benchmark: zig 0.17.1, Darwin 25.6.0 arm64, Apple A18 Pro (6 cores, 8192 MiB RAM, VM page 16384 B)
+allocator: c_allocator (wrapped by a counting allocator), mode fast
+database: 262144 pages x 4096 B = 1024 MiB; 32 forks per memory config
+timer     timer overhead (pair of reads)         x1                           med       42.0 ns  p99       42.0 ns  (resolution 41.0 ns: smallest non-zero difference)
+build     load all pages into base overlay       loaded x262144               med      410.8 ns  p99      410.8 ns 1080133136 B  nodes 2197008 B  pages 1077936128 B  rss 1085227008 B  footprint 1085735704 B  n=4161  (bytes for the whole structure; count = nodes)
+fork      Overlay.fork (owner thread)            loaded x1                    med       41.0 ns  p99       42.0 ns
+fork      release fork (deinit, unwritten)       loaded x1                    med        0.0 ns  p99       42.0 ns
+fork      Overlay.fork (owner thread)            loaded x100                  med        1.7 ns  p99        2.1 ns
+fork      release fork (deinit, unwritten)       loaded x100                  med        1.7 ns  p99        2.5 ns
+fork      Overlay.fork (owner thread)            loaded x1000                 med        1.8 ns  p99        1.9 ns
+fork      release fork (deinit, unwritten)       loaded x1000                 med        1.8 ns  p99        1.8 ns
+write     first put after fork                   loaded x100                  med      533.3 ns  p99      900.0 ns  (one page per fork, 100 forks per sample)
+write     repeated put, same page                loaded x100                  med       96.7 ns  p99      120.0 ns
+write     first getMut after fork                loaded x100                  med      704.2 ns  p99     1341.3 ns  (loaded: copies the 4 KiB page; empty: new page, caller fills)
+write     repeated getMut, same page             loaded x100                  med       15.0 ns  p99       18.3 ns
+get       get hit (random page of 1 GiB tree)    loaded x1000                 med        3.5 ns  p99        4.4 ns
+memory    per fork after k writes                loaded uniform k=1                 5696 B  nodes 1584 B  pages 4112 B  rss 0 B  footprint 0 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded uniform k=1 x1        med      750.0 ns  p99     1375.0 ns
+memory    per fork after k writes                loaded uniform k=10               51829 B  nodes 10709 B  pages 41120 B  rss 35328 B  footprint 35328 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded uniform k=10 x10      med      583.3 ns  p99      787.5 ns
+memory    per fork after k writes                loaded uniform k=100             490829 B  nodes 79629 B  pages 411200 B  rss 458240 B  footprint 458753 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded uniform k=100 x100    med      524.6 ns  p99      610.4 ns
+diff      diff(snapshot, fork)                   loaded uniform k=100 x1      med    15458.0 ns  p99    15625.0 ns  n=100  (count = pages reported)
+diff      diff(fork, fork), both written         loaded uniform k=100 x1      med    26375.0 ns  p99    36125.0 ns  n=200  (count = pages reported)
+memory    per fork after k writes                loaded uniform k=1000           4615052 B  nodes 503052 B  pages 4112000 B  rss 4247552 B  footprint 4249603 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded uniform k=1000 x1000  med      429.3 ns  p99      986.4 ns
+diff      diff(snapshot, fork)                   loaded uniform k=1000 x1     med    96167.0 ns  p99   113542.0 ns  n=1000  (count = pages reported)
+diff      diff(fork, fork), both written         loaded uniform k=1000 x1     med   197459.0 ns  p99   406583.0 ns  n=1996  (count = pages reported)
+get       get hit (page written by the fork)     loaded uniform k=1000 x1000  med        2.7 ns  p99        2.8 ns
+get       get hit (page shared from base)        loaded uniform k=1000 x1000  med        3.2 ns  p99        4.2 ns
+memory    per fork after k writes                loaded clustered k=1               5696 B  nodes 1584 B  pages 4112 B  rss 0 B  footprint 0 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded clustered k=1 x1      med      625.0 ns  p99   105250.0 ns
+memory    per fork after k writes                loaded clustered k=10             46846 B  nodes 5726 B  pages 41120 B  rss 512 B  footprint 512 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded clustered k=10 x10    med      437.5 ns  p99      637.5 ns
+memory    per fork after k writes                loaded clustered k=100           417635 B  nodes 6435 B  pages 411200 B  rss 1536 B  footprint 2049 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded clustered k=100 x100  med      297.9 ns  p99      377.1 ns
+diff      diff(snapshot, fork)                   loaded clustered k=100 x1    med     1375.0 ns  p99     1500.0 ns  n=100  (count = pages reported)
+diff      diff(fork, fork), both written         loaded clustered k=100 x1    med     2416.0 ns  p99     2459.0 ns  n=199  (count = pages reported)
+memory    per fork after k writes                loaded clustered k=1000         4126009 B  nodes 14009 B  pages 4112000 B  rss 8704 B  footprint 8704 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      loaded clustered k=1000 x1000  med      315.5 ns  p99      473.9 ns
+diff      diff(snapshot, fork)                   loaded clustered k=1000 x1   med     4334.0 ns  p99     4708.0 ns  n=1000  (count = pages reported)
+diff      diff(fork, fork), both written         loaded clustered k=1000 x1   med    10833.0 ns  p99    73375.0 ns  n=1999  (count = pages reported)
+get       get hit (page written by the fork)     loaded clustered k=1000 x1000  med        2.2 ns  p99       17.7 ns
+get       get hit (page shared from base)        loaded clustered k=1000 x1000  med        3.5 ns  p99        4.3 ns
+mt-fork   Snapshot.fork, total forks over T threads T=1 x100                     med        2.1 ns  p99        2.9 ns  wall 2.6 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=1 x100                     med        1.7 ns  p99        2.5 ns  wall 2.0 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   Snapshot.fork, total forks over T threads T=4 x100                     med       55.8 ns  p99      162.1 ns  wall 17.7 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=4 x100                     med       35.8 ns  p99      123.3 ns  wall 11.6 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   Snapshot.fork, total forks over T threads T=8 x100                     med       58.3 ns  p99      150.8 ns  wall 34.4 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=8 x100                     med       35.0 ns  p99      111.3 ns  wall 47.4 us  n=1000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   Snapshot.fork, total forks over T threads T=1 x100                     med        2.1 ns  p99        2.5 ns  wall 228.3 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=1 x100                     med        1.7 ns  p99        2.1 ns  wall 179.3 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   Snapshot.fork, total forks over T threads T=4 x100                     med       55.0 ns  p99      262.5 ns  wall 1770.4 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=4 x100                     med       34.2 ns  p99      195.4 ns  wall 1107.0 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   Snapshot.fork, total forks over T threads T=8 x100                     med       66.3 ns  p99      456.3 ns  wall 2297.8 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+mt-fork   release those forks concurrently       T=8 x100                     med       60.4 ns  p99      445.4 ns  wall 1923.5 us  n=100000  (per-fork latency from batches of 100 forks; wall = median over rounds; n = total forks)
+fork      Overlay.fork (owner thread)            empty x1                     med        0.0 ns  p99       42.0 ns
+fork      release fork (deinit, unwritten)       empty x1                     med        0.0 ns  p99       42.0 ns
+fork      Overlay.fork (owner thread)            empty x100                   med        0.8 ns  p99        0.8 ns
+fork      release fork (deinit, unwritten)       empty x100                   med        0.4 ns  p99        0.4 ns
+fork      Overlay.fork (owner thread)            empty x1000                  med        0.6 ns  p99        0.6 ns
+fork      release fork (deinit, unwritten)       empty x1000                  med        0.3 ns  p99        0.3 ns
+write     first put after fork                   empty x100                   med      119.2 ns  p99      123.3 ns  (one page per fork, 100 forks per sample)
+write     repeated put, same page                empty x100                   med       81.7 ns  p99       84.6 ns
+write     first getMut after fork                empty x100                   med       63.8 ns  p99      132.1 ns  (loaded: copies the 4 KiB page; empty: new page, caller fills)
+write     repeated getMut, same page             empty x100                   med        8.8 ns  p99        9.6 ns
+get       get miss (empty overlay)               empty x1000                  med        0.5 ns  p99        0.5 ns
+memory    per fork after k writes                empty uniform k=1                  4184 B  nodes 72 B  pages 4112 B  rss 0 B  footprint 0 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty uniform k=1 x1         med      125.0 ns  p99      500.0 ns
+memory    per fork after k writes                empty uniform k=10                41678 B  nodes 558 B  pages 41120 B  rss 1024 B  footprint 1024 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty uniform k=10 x10       med      320.8 ns  p99      925.0 ns
+memory    per fork after k writes                empty uniform k=100              415609 B  nodes 4409 B  pages 411200 B  rss 4608 B  footprint 4608 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty uniform k=100 x100     med      326.7 ns  p99      538.8 ns
+diff      diff(snapshot, fork)                   empty uniform k=100 x1       med      834.0 ns  p99      875.0 ns  n=100  (count = pages reported)
+diff      diff(fork, fork), both written         empty uniform k=100 x1       med     1333.0 ns  p99     1459.0 ns  n=200  (count = pages reported)
+memory    per fork after k writes                empty uniform k=1000            4142857 B  nodes 30857 B  pages 4112000 B  rss 35840 B  footprint 35840 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty uniform k=1000 x1000   med      347.3 ns  p99      488.7 ns
+diff      diff(snapshot, fork)                   empty uniform k=1000 x1      med     5792.0 ns  p99     5834.0 ns  n=1000  (count = pages reported)
+diff      diff(fork, fork), both written         empty uniform k=1000 x1      med    10208.0 ns  p99    18750.0 ns  n=2000  (count = pages reported)
+get       get hit (page written by the fork)     empty uniform k=1000 x1000   med        2.2 ns  p99        2.2 ns
+get       get miss (served by base file)         empty uniform k=1000 x1000   med        1.3 ns  p99        1.3 ns
+memory    per fork after k writes                empty clustered k=1                4136 B  nodes 24 B  pages 4112 B  rss 0 B  footprint 0 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty clustered k=1 x1       med       84.0 ns  p99    67292.0 ns
+memory    per fork after k writes                empty clustered k=10              41455 B  nodes 335 B  pages 41120 B  rss 0 B  footprint 0 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty clustered k=10 x10     med      441.7 ns  p99     1987.5 ns
+memory    per fork after k writes                empty clustered k=100            412289 B  nodes 1089 B  pages 411200 B  rss 1024 B  footprint 1024 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty clustered k=100 x100   med      407.5 ns  p99     1086.7 ns
+diff      diff(snapshot, fork)                   empty clustered k=100 x1     med      209.0 ns  p99      292.0 ns  n=100  (count = pages reported)
+diff      diff(fork, fork), both written         empty clustered k=100 x1     med      458.0 ns  p99      500.0 ns  n=199  (count = pages reported)
+memory    per fork after k writes                empty clustered k=1000          4120632 B  nodes 8632 B  pages 4112000 B  rss 10240 B  footprint 10240 B  n=32  (count = forks averaged)
+write     k distinct puts into a fresh fork      empty clustered k=1000 x1000  med      270.4 ns  p99      528.0 ns
+diff      diff(snapshot, fork)                   empty clustered k=1000 x1    med     2208.0 ns  p99     2583.0 ns  n=1000  (count = pages reported)
+diff      diff(fork, fork), both written         empty clustered k=1000 x1    med     4041.0 ns  p99    15959.0 ns  n=1999  (count = pages reported)
+get       get hit (page written by the fork)     empty clustered k=1000 x1000  med        2.2 ns  p99        2.3 ns
+get       get miss (served by base file)         empty clustered k=1000 x1000  med        1.3 ns  p99        1.4 ns
+baseline  full map copy, 262144 entries (loaded) x1                           med  2182625.0 ns  p99  2373584.0 ns    6815768 B  n=262144  (AutoHashMap(u32, usize).clone; pointers only, pages not copied or retained)
+baseline  full map copy, 1000 entries (k=1000)   x1                           med     2250.0 ns  p99     2625.0 ns      26648 B  n=1000  (AutoHashMap(u32, usize).clone; pointers only, pages not copied or retained)
+baseline  memcpy 1 GiB (pre-faulted target)      x1                           med 45386084.0 ns  p99 105936083.0 ns 1073741824 B
+baseline  alloc + memcpy 1 GiB (fresh target)    x1                           med 43333667.0 ns  p99 44079292.0 ns 1073741824 B  (proxy for backup API / deserialize)
+results written to bench/results/pagetable-Darwin-arm64-c.json

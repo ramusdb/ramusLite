@@ -1385,7 +1385,3 @@ fn visitNode(
         }
     }
 }
-
-test {
-    _ = @import("pagetable_test.zig");
-}

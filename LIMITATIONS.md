@@ -7,18 +7,21 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 |----|------|--------|
 | L1 | Fuzzing on macOS | closed (works) |
 | L2 | ThreadSanitizer on macOS arm64 | mitigated (works, with gaps; re-run on Linux) |
-| L3 | Benchmark platform | open |
+| L3 | Benchmark platform | open (macOS numbers taken; Linux re-run pending) |
 | L4 | `page_size` changes | open (by design) |
 | L5 | `getMut` lifetime checks are Debug-only and partial | open |
 | L6 | Panics in the model test are not shrunk | open |
 | L7 | Capacity slack after in-place truncation | accepted |
 | L8 | 32-bit reference counts | accepted |
 | L9 | `diff` does not list pages held by neither overlay | by design |
-| L10 | Two allocations per new page | open (benchmark) |
+| L10 | Two allocations per new page | closed (measured in step 4: minor) |
 | L11 | `stats` is a snapshot under concurrency | accepted |
 | L12 | `get` / iterator slices are not lifetime-checked | open |
 | L13 | Single-owner `Overlay` and `Snapshot` rules are not enforced | open |
 | L14 | Freed memory is poisoned in safety builds | accepted |
+| L15 | Concurrent `Snapshot.fork` contends on the root reference count | open (proposal pending) |
+| L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (proposal pending) |
+| L17 | Benchmark measurement caveats (timer, RSS, sample counts) | accepted |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -52,9 +55,13 @@ Remaining: the final TSan run belongs on Linux x86_64 (with L3), where TSan
 also checks `free`; and TSan only sees interleavings that the test produces.
 
 ## L3. Benchmark platform
-Benchmark numbers in `docs/pagetable.md` are taken on macOS / Apple A18 Pro
-(arm64). Final numbers will be re-run on Linux x86_64; allocator behavior
-(L10) and atomics costs differ between the two.
+Benchmark numbers (step 4) were taken on macOS 26 / Apple A18 Pro (arm64, 6
+cores, 8 GiB, 16 KiB VM pages): `bench/results/pagetable-Darwin-arm64-*.json`.
+Final numbers will be re-run on Linux x86_64 with the same binary options and
+compared file to file; allocator behavior and atomics costs differ between the
+two. The benchmark cross-compiles for `x86_64-linux-gnu` (checked, not run); its
+Linux code paths (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/self/statm`) are
+untested.
 
 ## L4. `page_size` changes are not supported
 An overlay's page size is fixed by `Overlay.init`. A database whose page size
@@ -102,9 +109,11 @@ branches' bounds and the caller derives those ranges.
 ## L10. Two allocations per new page
 A page is a small header (`refs`, data pointer) plus a separately allocated
 buffer of exactly `page_size` bytes aligned to `min(page_size, 4096)`. One
-combined allocation would cost an extra page with most allocators. The cost
-(two allocations, one more pointer hop in `get`) is to be measured by the
-benchmark.
+combined allocation would cost an extra page with most allocators.
+Closed (step 4): the first `put` into an empty fork (path of new nodes, page
+header and buffer) costs 97-119 ns median against 82 ns for overwriting a page
+in place, both dominated by the 4 KiB copy; the extra allocation is not worth
+a change. Memory cost: 16 B header per page (0.4% at 4 KiB pages).
 
 ## L11. `stats` is a snapshot under concurrency
 `Overlay.stats` reads reference counts to split owned from shared memory. If
@@ -134,8 +143,45 @@ its reference count. This makes use-after-free reads visible and gives TSan an
 access to check the release ordering against (L2). Cost: one pass over the
 memory per free, Debug/ReleaseSafe only; ReleaseFast does nothing.
 
+## L15. Concurrent `Snapshot.fork` contends on the root reference count
+Every `Snapshot.fork` increments the same counter (the root node's `refs`).
+Step 4, 100 000 forks of one snapshot (`mt-fork` rows): one thread 2.1 ns per
+fork (228 us total); 4 threads 53-55 ns per fork, 1.77 ms wall; 8 threads
+66-69 ns per fork, 2.1-2.3 ms wall. Spreading the forks over threads is slower
+in total than one thread, because the counter's cache line moves between
+cores on every fork; releasing forks concurrently behaves the same way.
+In absolute terms 1000 forks from 8 threads take 34 us. Whether this matters
+depends on the VFS fork rate; options (not implemented): batch retain
+(`Snapshot.forkMany`), per-thread replicas of the snapshot root, or accept.
+
+## L16. 64-way path copies are costly for sparse writes into a loaded tree
+A write that copies a path copies every node on it with its whole child array:
+up to 16 + 64 x 8 = 528 B per level, 3 levels for 2^18 pages. When the
+overlay itself holds a full database (step 4 `loaded` scenario: 262144 pages)
+and forks write uniformly random pages, node bytes per fork are 1584 B for 1
+page (38% of the 4112 B page), 10.7 KB for 10 pages (26%), 80 KB for 100
+(19%), 503 KB for 1000 (12%). Clustered writes: 14 KB for 1000 pages (0.3%).
+In the realistic `empty` scenario (base pages in the file) node bytes are 0.2-1.7%
+of page bytes for every k and pattern. Options (not implemented): accept; a
+smaller fanout (32-way: 4 levels x 272 B; 16-way: 5 x 144 B, at one or two more
+pointer hops per lookup).
+
+## L17. Benchmark measurement caveats
+* macOS timer (`Io.Timestamp` with `.awake`) ticks in ~41.7 ns steps; rows with
+  `batch` 1 below that (e.g. a single `fork`) only show 0 or 42 ns. Timed
+  operations are batched (100 or 1000 per sample) where they are cheap.
+* RSS/footprint deltas per fork are lower bounds: the allocator reuses memory
+  freed by earlier configurations, and the VM page is 16 KiB on Apple Silicon.
+  They match logical bytes only where fresh memory is needed (e.g. `loaded
+  uniform k=1000`: 4.25-4.53 MB RSS vs 4.62 MB logical). Quote logical bytes.
+* "k distinct puts into a fresh fork" has 32 samples (one per fork) and moves
+  by up to ~2x between runs; other medians agree within 10% between two runs.
+
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
 * 2026-12-02, step 3 (threads and allocation tests): L2 changed (TSan works
   with gaps, mitigated); L13 (single-owner rules, `Snapshot`) and L14 (freed
   memory poisoned in safety builds) added.
+* 2026-12-03, step 4 (benchmark): L3 updated (macOS numbers recorded, Linux
+  pending), L10 closed (measured), L15 (root refcount contention), L16 (64-way
+  path copy overhead on loaded trees) and L17 (measurement caveats) added.

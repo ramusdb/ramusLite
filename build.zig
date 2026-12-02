@@ -65,6 +65,43 @@ pub fn build(b: *std.Build) void {
         .filters = &.{"threads:"},
     });
     b.step("test-tsan", "Run the multithreaded tests under ThreadSanitizer").dependOn(&tsan.step);
+
+    // Benchmark: always ReleaseFast, links libc for c_allocator. `zig build bench`
+    // runs it once per allocator (one after the other, never concurrently) and
+    // writes bench/results/pagetable-<os>-<arch>-<allocator>.json. Extra
+    // arguments go to both runs, e.g. `zig build bench -- --quick`.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/pagetable_bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "pagetable", .module = b.createModule(.{
+                .root_source_file = b.path("src/pagetable.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }) },
+            .{ .name = "counting_allocator", .module = b.createModule(.{
+                .root_source_file = b.path("src/counting_allocator.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }) },
+        },
+    });
+    const bench_exe = b.addExecutable(.{ .name = "pagetable_bench", .root_module = bench_mod });
+    const bench_step = b.step("bench", "Run the page table benchmark (ReleaseFast, c_allocator then smp_allocator)");
+    var previous: ?*std.Build.Step = null;
+    for ([_][]const u8{ "c", "smp" }) |alloc_name| {
+        const run = b.addRunArtifact(bench_exe);
+        run.setCwd(b.path("."));
+        run.addArgs(&.{ "--allocator", alloc_name, "--out", "bench/results" });
+        run.addPassthruArgs();
+        run.has_side_effects = true;
+        if (previous) |p| run.step.dependOn(p);
+        previous = &run.step;
+        bench_step.dependOn(&run.step);
+    }
+    b.installArtifact(bench_exe);
 }
 
 const TestConfig = struct {
@@ -86,7 +123,7 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     options.addOption(u64, "seeds", cfg.seeds);
     options.addOption(usize, "ops", cfg.ops);
     const module = b.createModule(.{
-        .root_source_file = b.path("src/pagetable.zig"),
+        .root_source_file = b.path("src/tests.zig"),
         .target = cfg.target,
         .optimize = cfg.optimize,
         .sanitize_thread = cfg.sanitize_thread,

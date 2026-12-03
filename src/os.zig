@@ -1,5 +1,6 @@
-//! Bindings for `src/os.c` (open, fstat, pread, existence check of the base
-//! file). Errors come back as negative errno values.
+//! Bindings for `src/os.c`: reading the base file (open, fstat, pread,
+//! existence check) and writing a flattened file (create, pwrite, fsync,
+//! rename). Errors come back as negative errno values.
 
 pub const Stat = extern struct {
     dev: u64,
@@ -20,3 +21,10 @@ pub extern fn ramus_os_close(fd: c_int) c_int;
 pub extern fn ramus_os_fstat(fd: c_int, out: *Stat) c_int;
 pub extern fn ramus_os_exists(path: [*:0]const u8) c_int;
 pub extern fn ramus_os_pread(fd: c_int, buf: [*]u8, n: usize, off: i64) i64;
+pub extern fn ramus_os_create_excl(path: [*:0]const u8) c_int;
+pub extern fn ramus_os_pwrite_all(fd: c_int, buf: [*]const u8, n: usize, off: i64) c_int;
+pub extern fn ramus_os_fsync(fd: c_int) c_int;
+pub extern fn ramus_os_rename(from: [*:0]const u8, to: [*:0]const u8) c_int;
+pub extern fn ramus_os_unlink(path: [*:0]const u8) c_int;
+pub extern fn ramus_os_fsync_dir_of(path: [*:0]const u8) c_int;
+pub extern fn ramus_os_stat_path(path: [*:0]const u8, out: *Stat) c_int;

@@ -13,14 +13,14 @@ comptime {
     _ = @import("vfs.zig");
 }
 
-const RAMUS_OK: c_int = @intFromEnum(ramus.Code.ok);
+const RAMUS_OK: c_int = @backingInt(ramus.Code.ok);
 
 pub const DbOptions = extern struct { reserved: u32 };
 pub const ConnOptions = extern struct { cache_size: i64 };
 pub const Stats = extern struct { overlay_bytes: u64, live_snapshots: u64, live_branches: u64 };
 
 fn rc(err: ramus.Error) c_int {
-    return @intFromEnum(ramus.code(err));
+    return @backingInt(ramus.code(err));
 }
 
 fn misuse(comptime what: []const u8) c_int {
@@ -33,7 +33,7 @@ fn initSqlite() ?c_int {
 }
 
 export fn ramus_errstr(code: c_int) [*:0]const u8 {
-    return ramus.Code.describe(@enumFromInt(code)).ptr;
+    return ramus.Code.describe(@fromBackingInt(@intCast(code))).ptr;
 }
 
 export fn ramus_errmsg() [*:0]const u8 {
@@ -108,6 +108,21 @@ export fn ramus_branch_open(b: ?*ramus.Branch, opts: ?*const ConnOptions, out: ?
         options.cache_size = x.cache_size;
     };
     o.* = br.open(options) catch |e| return rc(e);
+    return RAMUS_OK;
+}
+
+export fn ramus_branch_snapshot(b: ?*ramus.Branch, out: ?*?*ramus.Snapshot) c_int {
+    const o = out orelse return misuse("ramus_branch_snapshot: out is NULL");
+    o.* = null;
+    const br = b orelse return misuse("ramus_branch_snapshot: branch is NULL");
+    o.* = br.snapshot() catch |e| return rc(e);
+    return RAMUS_OK;
+}
+
+export fn ramus_flatten(s: ?*ramus.Snapshot, path: ?[*:0]const u8) c_int {
+    const snap = s orelse return misuse("ramus_flatten: snapshot is NULL");
+    const p = path orelse return misuse("ramus_flatten: path is NULL");
+    snap.flatten(std.mem.span(p)) catch |e| return rc(e);
     return RAMUS_OK;
 }
 

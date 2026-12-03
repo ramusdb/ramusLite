@@ -188,9 +188,9 @@ fn benchDb(io: Io, arena: Allocator, out: *Io.Writer, path: [:0]const u8, cfg: C
     _ = c.sqlite3_close(probe);
     const name = std.fs.path.basename(path);
     try out.print("\n{s}: {d} pages x {d} B ({d:.1} MB), table \"{s}\" ({d} rows, rowid {d}..{d}), overlay of the loaded branch {d:.1} MB\n", .{
-        name,                    db.base_pages, db.page_size, @as(f64, @floatFromInt(size)) / 1e6,
-        target.table,            target.rows,   target.min_rowid,
-        target.max_rowid,        @as(f64, @floatFromInt(db.stats().overlay_bytes)) / 1e6,
+        name,                                                    db.base_pages, db.page_size,     @as(f64, @floatFromInt(size)) / 1e6,
+        target.table,                                            target.rows,   target.min_rowid, target.max_rowid,
+        @as(f64, @floatFromInt(db.stats().overlay_bytes)) / 1e6,
     });
     try out.flush();
 
@@ -238,9 +238,9 @@ fn benchDb(io: Io, arena: Allocator, out: *Io.Writer, path: [:0]const u8, cfg: C
             };
             try records.append(arena, rec);
             try out.print("  {t:<7} {t:<13} {d:>8} ops  median {d:>10.3} ms  (min {d:.3}, max {d:.3})  {d:>9.1} ns/op", .{
-                workload,                                            variant,                                         ops,
-                @as(f64, @floatFromInt(median)) / 1e6,               @as(f64, @floatFromInt(times[0])) / 1e6,
-                @as(f64, @floatFromInt(times[times.len - 1])) / 1e6, rec.ns_per_op,
+                workload,                              variant,                                 ops,
+                @as(f64, @floatFromInt(median)) / 1e6, @as(f64, @floatFromInt(times[0])) / 1e6, @as(f64, @floatFromInt(times[times.len - 1])) / 1e6,
+                rec.ns_per_op,
             });
             if (baseline) |b| try out.print("  x{d:.3} vs unix_excl", .{@as(f64, @floatFromInt(median)) / @as(f64, @floatFromInt(b))});
             if (xreads > 0) {
@@ -368,8 +368,8 @@ pub fn main(init: std.process.Init) !void {
     };
     try out.print("vfs_read_bench: Zig {s} {s}, SQLite {s} ({s})\ncompile options: {s}\n{s}, {s}, VM page {d} B\n" ++
         "runs {d} (median), lookups {d}, cache_size {d} pages, warm OS cache\n", .{
-        meta.zig,   meta.optimize, meta.sqlite,       meta.sqlite_source_id, meta.compile_options,
-        meta.os,    meta.cpu,      meta.vm_page_size, meta.runs,             meta.lookups,
+        meta.zig,         meta.optimize, meta.sqlite,       meta.sqlite_source_id, meta.compile_options,
+        meta.os,          meta.cpu,      meta.vm_page_size, meta.runs,             meta.lookups,
         meta.cache_pages,
     });
     try out.flush();

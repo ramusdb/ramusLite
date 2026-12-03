@@ -20,8 +20,9 @@
 //! Errors: functions return `Error`; `code` maps it to the C return code, and
 //! `lastMessage` gives a description of the latest failure on this thread.
 //!
-//! Step 2: db open with header checks, snapshots of the base, branches, read
-//! connections. Writes, `Branch.snapshot`, diff and flatten come in steps 3-4.
+//! Step 3: db open with header checks, snapshots, branches with read-write
+//! connections, `Branch.snapshot` (freeze between write transactions),
+//! `Snapshot.flatten`. Diff and the full fork API come in step 4.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -304,6 +305,15 @@ pub const Snapshot = struct {
         return openConnection(s.name, c.SQLITE_OPEN_READONLY);
     }
 
+    /// Writes the snapshot as a regular database file at `path`: every page
+    /// 1..page_count (overlay, base or zeros) into a temporary file next to
+    /// it, fsync, rename over `path`, fsync of the directory. The result opens
+    /// with stock SQLite and can be the base of a new `Db`. Refuses to
+    /// overwrite the base itself. Thread-safe.
+    pub fn flatten(s: *Snapshot, path: []const u8) Error!void {
+        return flattenView(s.db, s.tree.overlay(), path);
+    }
+
     /// `file:/ramus/<db>/s<id>?vfs=ramus&mode=ro`, for ATTACH by a connection
     /// opened with SQLITE_OPEN_URI, written into `buf`; `Misuse` if `buf` is
     /// too small.
@@ -332,6 +342,9 @@ pub const Branch = struct {
     /// Set while `open` runs `sqlite3_open_v2`: only that thread's `xOpen` may
     /// take the file slot. Guarded by the registry lock.
     opener: ?std.Thread.Id = null,
+    /// The open connection (set by `open`, cleared when its file closes).
+    /// Read by the owner only.
+    conn: ?*c.sqlite3 = null,
 
     /// Takes ownership of `overlay` on success.
     fn create(db: *Db, overlay: pagetable.Overlay) Error!*Branch {
@@ -376,7 +389,22 @@ pub const Branch = struct {
             const want = std.fmt.bufPrint(&want_buf, "{d}", .{n}) catch unreachable;
             try setPragma(db, set, "PRAGMA cache_size", want);
         }
+        b.conn = db;
         return db;
+    }
+
+    /// Freezes the branch's committed state into a new snapshot (one reference,
+    /// the caller's). `Busy` while the branch's connection is in a write
+    /// transaction: the overlay may then hold uncommitted pages. Allowed with
+    /// read statements open. Owner only.
+    pub fn snapshot(b: *Branch) Error!*Snapshot {
+        if (b.conn) |db| {
+            if (c.sqlite3_txn_state(db, "main") == c.SQLITE_TXN_WRITE)
+                return fail(error.Busy, "branch {s} is in a write transaction; snapshot between transactions", .{b.name});
+        }
+        var tree = b.overlay.freeze();
+        errdefer tree.deinit();
+        return Snapshot.create(b.db, tree);
     }
 
     /// Whether the branch's connection is open (its main file is open).
@@ -401,6 +429,47 @@ pub const Branch = struct {
         _ = db.live_branches.fetchSub(1, .release);
     }
 };
+
+fn flattenView(db: *Db, ov: *const pagetable.Overlay, path: []const u8) Error!void {
+    const gpa = db.backing;
+    const path_z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(path_z);
+    var existing: os.Stat = undefined;
+    if (os.ramus_os_stat_path(path_z, &existing) == 0 and existing.dev == db.identity.dev and existing.ino == db.identity.ino)
+        return fail(error.Misuse, "flatten would overwrite the base {s}", .{db.path});
+    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}.ramus-tmp-{d}", .{ path, registry.newId() }, 0);
+    defer gpa.free(tmp);
+    const fd = os.ramus_os_create_excl(tmp);
+    if (fd < 0) return fail(error.Io, "cannot create {s}: errno {d}", .{ tmp, -fd });
+    var keep = false;
+    defer if (!keep) {
+        _ = os.ramus_os_unlink(tmp);
+    };
+    {
+        defer _ = os.ramus_os_close(fd);
+        const ps: u64 = db.page_size;
+        const total: u64 = @as(u64, ov.bounds().page_count) * ps;
+        const chunk_len: usize = @intCast(@max(ps, 1 << 20)); // whole pages, 1 MiB
+        const chunk = try gpa.alloc(u8, chunk_len);
+        defer gpa.free(chunk);
+        var off: u64 = 0;
+        while (off < total) {
+            const n: usize = @intCast(@min(chunk_len, total - off));
+            const rc = vfs.readView(db, ov, chunk[0..n], off);
+            if (rc != c.SQLITE_OK) return fail(error.Io, "reading pages at offset {d} for {s} failed ({d})", .{ off, path, rc });
+            const w = os.ramus_os_pwrite_all(fd, chunk.ptr, n, @intCast(off));
+            if (w < 0) return fail(error.Io, "writing {s}: errno {d}", .{ tmp, -w });
+            off += n;
+        }
+        const f = os.ramus_os_fsync(fd);
+        if (f < 0) return fail(error.Io, "fsync of {s}: errno {d}", .{ tmp, -f });
+    }
+    const r = os.ramus_os_rename(tmp, path_z);
+    if (r < 0) return fail(error.Io, "rename {s} -> {s}: errno {d}", .{ tmp, path, -r });
+    keep = true;
+    const d = os.ramus_os_fsync_dir_of(path_z);
+    if (d < 0) return fail(error.Io, "fsync of the directory of {s}: errno {d}", .{ path, -d });
+}
 
 fn openConnection(name: [:0]const u8, flags: c_int) Error!*c.sqlite3 {
     var db: ?*c.sqlite3 = null;
@@ -430,7 +499,7 @@ fn setPragma(db: *c.sqlite3, set: [:0]const u8, query: [:0]const u8, want: []con
 }
 
 test "Code values match ramus.h" {
-    try std.testing.expectEqual(@as(c_int, 0), @intFromEnum(Code.ok));
-    try std.testing.expectEqual(@as(c_int, 5), @intFromEnum(Code.misuse));
-    try std.testing.expectEqualStrings("unknown ramus return code", Code.describe(@enumFromInt(99)));
+    try std.testing.expectEqual(@as(c_int, 0), @backingInt(Code.ok));
+    try std.testing.expectEqual(@as(c_int, 5), @backingInt(Code.misuse));
+    try std.testing.expectEqualStrings("unknown ramus return code", Code.describe(@fromBackingInt(@intCast(99))));
 }

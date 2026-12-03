@@ -30,6 +30,11 @@ pub fn build(b: *std.Build) void {
     const seed = b.option(u64, "seed", "Model test: run only this seed (a failure prints it)");
     const seeds = b.option(u64, "seeds", "Model test: number of seeds, starting at 0 (default: test 4, test-long 40)");
     const ops = b.option(usize, "ops", "Model test: operations per seed (default: test 300, test-long 2500)");
+    // Differential SQL test (src/vfs_tests/differential_test.zig): random SQL on a
+    // branch and on a unix copy, compared statement by statement and byte by byte.
+    const sql_seed = b.option(u64, "sql-seed", "SQL differential test: run only this seed (a failure prints it)");
+    const sql_seeds = b.option(u64, "sql-seeds", "SQL differential test: number of seeds, starting at 0 (default: test 15, test-long 60)");
+    const sql_ops = b.option(usize, "sql-ops", "SQL differential test: statements per seed (default: test 400, test-long 2000)");
 
     const fast = addTests(b, .{
         .target = target,
@@ -38,6 +43,7 @@ pub fn build(b: *std.Build) void {
         .seed = seed,
         .seeds = seeds orelse 4,
         .ops = ops orelse 300,
+        .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 15, .ops = sql_ops orelse 400 },
     });
     const test_step = b.step("test", "Run the fast test suite");
     test_step.dependOn(&fast.step);
@@ -71,6 +77,7 @@ pub fn build(b: *std.Build) void {
         .seed = seed,
         .seeds = seeds orelse 40,
         .ops = ops orelse 2500,
+        .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 60, .ops = sql_ops orelse 2000 },
     });
     b.step("test-long", "Run the full seeded model runs and full-size tests (minutes in Debug)").dependOn(&long.step);
 
@@ -84,6 +91,7 @@ pub fn build(b: *std.Build) void {
         .seed = seed,
         .seeds = 0,
         .ops = 0,
+        .sql = .{ .seed = null, .seeds = 0, .ops = 0 },
         .sanitize_thread = true,
         .filters = &.{"threads:"},
     });
@@ -156,6 +164,7 @@ const TestConfig = struct {
     seed: ?u64,
     seeds: u64,
     ops: usize,
+    sql: struct { seed: ?u64, seeds: u64, ops: usize },
     sanitize_thread: bool = false,
     filters: []const []const u8 = &.{},
 };
@@ -167,11 +176,15 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     options.addOption(?u64, "seed", cfg.seed);
     options.addOption(u64, "seeds", cfg.seeds);
     options.addOption(usize, "ops", cfg.ops);
+    options.addOption(?u64, "sql_seed", cfg.sql.seed);
+    options.addOption(u64, "sql_seeds", cfg.sql.seeds);
+    options.addOption(usize, "sql_ops", cfg.sql.ops);
     // Debug test builds compile SQLite with SQLITE_DEBUG: its internal asserts
     // then check how SQLite uses our VFS. Never in the library or the benchmark,
-    // and not under TSan: SQLITE_DEBUG's testcase() macro increments a global
-    // counter (sqlite3CoverageCounter) without synchronization on purpose,
-    // which TSan reports; the TSan step checks SQLite's production code paths.
+    // and not under TSan: SQLITE_DEBUG writes debug-only globals without
+    // synchronization (sqlite3CoverageCounter in testcase(), the parser trace
+    // state in sqlite3ParserTrace), which TSan reports (LIMITATIONS.md L21);
+    // the TSan step checks SQLite's production code paths.
     const sqlite_debug = cfg.optimize == .debug and !cfg.sanitize_thread;
     options.addOption(bool, "sqlite_debug", sqlite_debug);
     const module = b.createModule(.{
@@ -189,6 +202,8 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     module.addOptions("test_options", options);
     const tests = b.addTest(.{ .root_module = module, .filters = cfg.filters });
     const run = b.addRunArtifact(tests);
+    // Tests run in the build root (fixtures go to .zig-cache/ there).
+    run.setCwd(b.path("."));
     // A TSan report does not change the test's exit status by itself.
     if (cfg.sanitize_thread) run.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1");
     return run;

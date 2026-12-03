@@ -24,69 +24,66 @@ only between write transactions; merge not needed, diff needed.
 ## Current state (verified 2026-12-03)
 Zig 0.17.1 (pinned exactly: `build.zig` rejects any other version; source of
 truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro,
-8 GiB, APFS. Commits, page table phase: `0ddd507` (overlay + model tests),
-`9c981c7` (Zig pin), `7acd53e` (`Snapshot`, threads/TSan), `0420133`
-(benchmark, `bench/results/`), `23ef9b2` (`docs/pagetable.md`).
-VFS phase:
+8 GiB, APFS. Page table commits: `0ddd507`, `9c981c7`, `7acd53e`, `0420133`,
+`23ef9b2`. VFS phase:
 - step 0 (review only, no commit): API check, picks, flags, layout agreed.
 - step 1 `3a8a0c7`: SQLite 3.54.1 amalgamation pinned in `build.zig.zon`
-  (URL + Zig hash; zip SHA3-256 `92281c86...df28e30`, checked), unpacked into
-  `zig-pkg/` (gitignored); `build.zig` `addSqlite` compiles `sqlite3.c` and
-  `src/os.c` into every module that needs them (same optimize/sanitizer) and
-  generates bindings with `addTranslateC` (import `sqlite_c`); "ramus" VFS
-  registered via `SQLITE_EXTRA_INIT`, not default; test 1 (`smoke.zig`,
-  `tests/c_api_test.c`, strict C99 against `libramus.a`).
-- step 2 `3666323`: read path.
-  `src/ramus.zig` (Zig API: `Db.open` with header/WAL/side-file checks and
-  identity check at every connection open; ref-counted `Snapshot`; `Branch`
-  with one read-write connection and the three pragmas; per-thread error
-  message `lastMessage`), `src/registry.zig` (names `/ramus/<db>/b|s<id>` ->
-  objects, one pthread mutex), `src/vfs.zig` (`xOpen` from the registry, rest
-  delegated to `unix`; `readView` = any offset/length, `.page` memcpy, `.base`
-  pread of exactly the bytes asked, `.zero`, `.eof` -> zero fill +
-  SHORT_READ; iocaps as `unix`: POWERSAFE_OVERWRITE|SUBPAGE_READ, snapshots +
-  IMMUTABLE; branch `xWrite`/`xTruncate` fail until step 3), `src/os.c` (open,
-  fstat, pread, exists: portable, since Zig 0.17 std lacks a portable fstat
-  with device id). C API: db open/close/snapshot/stats, snapshot
-  branch/release/open/name, branch open/close, plus `ramus_errmsg` (new).
-  Tests 2 and 7 (`src/vfs_tests/read_test.zig`, `snapshot_test.zig`), C test
-  extended. Read microbenchmark `bench/vfs_read_bench.zig`, results in
-  `bench/results/vfs/` (see README there).
+  (zip SHA3-256 `92281c86...df28e30`, checked; unpacked into gitignored
+  `zig-pkg/`); `addSqlite` compiles `sqlite3.c` + `src/os.c` per module and
+  binds with `addTranslateC` (import `sqlite_c`); "ramus" VFS registered via
+  `SQLITE_EXTRA_INIT`, never default; test 1 (`smoke.zig`, strict C99
+  `tests/c_api_test.c` against `libramus.a`).
+- step 2 `3666323`: read path. `src/ramus.zig` (Zig API: `Db.open` with
+  header/WAL/side-file checks, base identity re-checked at every connection
+  open; ref-counted `Snapshot`; `Branch` with one read-write connection;
+  per-thread `lastMessage`), `src/registry.zig` (names `/ramus/<db>/b|s<id>`,
+  one pthread mutex), `src/vfs.zig` (`readView`: `.page` memcpy, `.base`
+  pread, `.zero`, `.eof` -> SHORT_READ; iocaps as `unix`), `src/os.c`.
+  Tests 2 and 7; read microbenchmark `bench/vfs_read_bench.zig`.
+- step 3 (this commit, see `git log`): write path. `xWrite` (whole aligned
+  pages only, else IOERR_WRITE) -> `overlay.put`; `xTruncate` -> `truncate`;
+  `xSync` no-op; locks recorded, no-ops. `SQLITE_FCNTL_PRAGMA` on a branch
+  refuses journal_mode != MEMORY, locking_mode != EXCLUSIVE and page_size !=
+  the base's ("ramus: ..." error; L4). `Branch.snapshot` (BUSY in a write
+  transaction, via `sqlite3_txn_state`), `Snapshot.flatten` (temp file, fsync,
+  rename, dir fsync; refuses the base; L23). C API adds `ramus_flatten` and
+  (early, needed to flatten a branch from C) `ramus_branch_snapshot`. Tests:
+  `src/vfs_tests/differential_test.zig` (test 3 + test 6 + pragma test),
+  generator `sqlgen.zig`, minimizer `minimize.zig` (ddmin); fixtures take an
+  auto_vacuum mode. Scope and gaps: L22. Mutation check done: ignoring
+  `xTruncate` or dropping some overwrites fails test 3 and minimizes to one
+  statement. Also: TSan suppression tried and dropped (L21), `ramus_errmsg`
+  lifetime documented, `bench/linux/{setup.sh,README.md}` prepared (not run).
 
-Build steps (all verified passing at step 2):
-- `zig build test`: 30 Zig tests (+1 skipped: the >1 GiB base) + the C API
-  test, ~25 s Debug incl. fixtures. Prints SQLite version and compile options.
-- `zig build test-long`: also model test 40 x 2500, full-size thread tests and
-  a 1.15 GB base (lock-byte page) generated once into
-  `.zig-cache/ramus-fixtures/` (generation ~3 min the first time); ~7 min
-  total in Debug (measured while test-tsan ran alongside).
-- `zig build test-tsan`: `threads:` tests (page table + snapshot readers and
-  registry churn) under TSan, Debug, libc malloc; `sqlite3.c` instrumented,
-  compiled without `SQLITE_DEBUG` (L21). ~5 min incl. the TSan compile of
-  SQLite (measured alongside test-long).
+Build steps (all verified passing at step 3):
+- `zig build test`: 38 Zig tests (+1 skipped: the >1 GiB base) + the C API
+  test, ~50 s Debug (test 3: 15 seeds x 400 statements, ~26 s). A passing run
+  prints SQLite's version and compile options; the build runner labels that
+  stderr with "failed command" although the step succeeds.
+- `zig build test-long`: model test 40 x 2500, SQL test 60 x 2000, full-size
+  thread tests and a 1.15 GB base (generated once into
+  `.zig-cache/ramus-fixtures/`, ~3 min the first time). ~18 min in Debug
+  (39/39 at step 3), mostly test 3; its 64 KiB-page seeds are the slowest.
+- `zig build test-tsan`: `threads:` tests under TSan (Debug, libc malloc,
+  `sqlite3.c` instrumented without `SQLITE_DEBUG`, L21); ~5 min.
+- SQL test options: `-Dsql-seed=N` (one seed), `-Dsql-seeds`, `-Dsql-ops`.
 - `zig build lib`: `zig-out/lib/libramus.a` + `zig-out/include/{ramus,sqlite3}.h`.
 - `zig build install`: also `zig-out/bin/{pagetable_bench,vfs_read_bench}`.
 
 ## Design decisions (agreed with the user)
-Page table (full list: `docs/pagetable.md`): 64-way radix tree, top-down
-`refs == 1` ownership, `page_count` + `base_limit` bounds, OOM-atomic
-mutations, single-owner `Overlay`, cross-thread sharing only via `Snapshot`
-(L13), freed memory poisoned in safety builds (L14). `truncate` also grows
-(holes read as zero), so `xTruncate` needs no module change.
+Page table: see `docs/pagetable.md` (64-way radix tree, OOM-atomic,
+single-owner `Overlay`, sharing only via `Snapshot`; `truncate` also grows).
 VFS (step 0 review, 2026-12-03):
 - SQLite flags: `THREADSAFE=2`, `ENABLE_DBSTAT_VTAB`, `DEFAULT_MEMSTATUS=0`,
   `DQS=0`, `OMIT_SHARED_CACHE`, `EXTRA_INIT=ramus_extra_init`; `SQLITE_DEBUG`
   only in Debug test builds. Memory status is turned on with
   `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1)` only in benchmark memory runs,
   for all methods alike. UBSan (Zig Debug default for C): report, never disable.
-- `ramus_snapshot` is reference-counted: connections and ATTACHes hold their
-  own reference; the page table `Snapshot` is deinit'ed with the last one.
-- `ramus_snapshot_name` returns `file:/ramus/...?vfs=ramus&mode=ro` (attaching
-  connection needs `SQLITE_OPEN_URI`).
+- `ramus_snapshot` is ref-counted (connections and ATTACHes hold one; the
+  tree is freed with the last). Its name is `file:/ramus/...?vfs=ramus&mode=ro`.
 - Allocator: libc malloc (same as SQLite) by default for all handles and
   overlays; overlay pages/nodes go through the atomic `Counting`
   (`Db.stats().overlay_bytes`). Tests inject `std.testing.allocator`.
-- `SQLITE_DEBUG` in `test`/`test-long` only, not under TSan (L21).
 - Mid-transaction fork guard: the RAMUS_BUSY check is `sqlite3_txn_state`. A
   dirty flag is only a Debug diagnostic unless tests show a case txn_state
   misses; decide in step 4. Source facts (3.54.1): `COMMIT_PHASETWO` is sent
@@ -100,8 +97,9 @@ VFS (step 0 review, 2026-12-03):
   `phys_footprint`; record compressions/swapouts before and after every memory
   run and flag runs where they changed (not compared across methods).
 
-Known limitations: `LIMITATIONS.md` L1-L21 (VFS so far: L18 data size, L19 base
-never written, L20 base requirements, L21 no SQLITE_DEBUG under TSan).
+Known limitations: `LIMITATIONS.md` L1-L23 (VFS so far: L18 data size, L19 base
+never written, L20 base requirements, L21 no SQLITE_DEBUG under TSan, L22
+differential test scope, L23 flatten cost).
 
 ## Benchmark summary (page table only, step 4, macOS arm64; L3)
 Not end-to-end. Full tables: `docs/pagetable.md`. 262144 x 4 KiB pages:
@@ -110,24 +108,49 @@ get 1.2-3.5 ns; concurrent `Snapshot.fork` 53-69 ns on 4-8 threads (L15,
 accepted; revisit if the end-to-end profile shows fork). L16: keep 64-way,
 remedy is flattening. L17: rerun per-write rows before quoting externally.
 
+## Stop criteria and verdict rule (task prompt; rule fixed 2026-12-03, before any step-6 numbers)
+Verdict table in the final report and here: criterion | measured | threshold |
+PASS / FAIL / INCONCLUSIVE / NOT CHECKED | evidence. Thresholds never change
+after numbers exist; a disagreement with a threshold is stated separately.
+- S1 in-process (C `fork()` = lower bound for `os.fork()`, backup API,
+  deserialize): ramus >= 3x better in memory per fork at N = 100 and 1000 (dbs
+  >= median size), or in time to a ready fork. Threads/torch convenience:
+  NOT CHECKED until the Python stage.
+- S2 offshoot/reflink (proxy: clonefile on APFS): FAIL if clonefile is within
+  2x of ramus on both fork latency and memory at N = 100/1000.
+- S3 overlayfs / no cloning (ext4): ramus first-write cost vs full file copy;
+  verdict needs Linux (NOT CHECKED on the Mac; plan in bench/linux/README.md).
+- S4 Chronos query tax: ramus query time / stock SQLite, geometric mean over
+  R, must be <= 1.10x ("partially checked": Chronos itself is not run).
+  Baseline (user, 2026-12-03): stock `unix` VFS with locking_mode=EXCLUSIVE
+  and mmap_size=0. Stock default locking and mmap_size = file size are
+  reported next to it as references only.
+- Measurement and verdict rule for S4 (user, 2026-12-03): variants
+  interleaved (ABAB...), >= 21 runs per variant, 95% bootstrap confidence
+  interval of the geometric-mean ratio. PASS if the upper bound <= 1.10; FAIL
+  if the lower bound > 1.10; otherwise INCONCLUSIVE. The same reporting (point
+  estimate + 95% CI) applies to the other ratio-based criteria (S1 3x, S2 2x),
+  each judged against its own threshold the same way.
+- Step-6 report wording: "no query overhead" holds against stock SQLite
+  without mmap; give the mmap ratio next to it.
+- xFetch: decide in step 6 on R; not started. If proposed, its design must pin
+  overlay pages (refcount) between xFetch and xUnfetch, since a write after a
+  fork replaces the page.
+
 ## Read microbenchmark (VFS step 2; end-to-end SQLite reads, not step 6)
-Files and method: `bench/results/vfs/`, `bench/results/README.md`. Tiny cache
-(10 pages) and default cache, 4 runs total, BIRD copies in `bench/data/`.
-- `ramus_empty` vs `unix_excl` (both pread, exclusive locking): lookups
-  0.85-1.09x, scans 0.92-1.13x (mostly 0.99-1.07x); per-xRead difference on
-  the large databases -60..+80 ns, i.e. within run-to-run noise.
-- `unix_mmap` beats both: point lookups 2.2-3x faster, scans 1.04-1.9x
-  (largest on codebase_community, 4 KiB pages). Above the 10-15% rule of the
-  task prompt, so xFetch is a candidate next step; decision with the R
-  workload in step 6.
-- `ramus_loaded` (pages in the overlay, memcpy) is 1.6-1.9x faster than pread
-  on lookups.
-- `unix_normal` (stock locking) is 3-4.5x slower on lookups (change-counter
-  check per statement); open question for the user: S4 baseline locking mode.
+Files and method: `bench/results/vfs/`, `bench/results/README.md` (tiny and
+default cache, 4 runs, BIRD copies in `bench/data/`). `ramus_empty` vs
+`unix_excl` (both pread, exclusive locking): lookups 0.85-1.09x, scans
+0.92-1.13x (noise). `unix_mmap` is 2.2-3x faster on point lookups (xFetch
+candidate, decide in step 6). `ramus_loaded` (overlay memcpy) 1.6-1.9x faster
+than pread on lookups. `unix_normal` 3-4.5x slower on lookups (hence the S4
+baseline uses exclusive locking).
 
 ## Next
-Step 2 review stop (agreed): show the read-overhead numbers and wait. Then
-step 3 (write path, pragma enforcement, flatten, tests 3 and 6).
-Open for the user: S4 baseline locking mode; access to the user's Linux VM
-(4 CPU, 16 GB) for L2/L3 runs.
+Step 4 (agreed order; review stop after it): forks (`ramus_branch_fork`), the
+rest of the C API, the fork-between-transactions guard decision (above),
+`ramus_diff` / `ramus_diff_tables`, tests 4, 5, 9, 11. No review stop after
+step 3 (per the task prompt).
+Linux stage (agreed): after step 6, not before. Machine, rules and commands:
+`bench/linux/README.md`, setup `bench/linux/setup.sh` (prepared, not run).
 Follow-ups elsewhere: Linux re-run of benchmarks and TSan (L2, L3).

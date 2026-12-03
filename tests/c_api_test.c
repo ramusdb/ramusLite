@@ -38,14 +38,16 @@ static void api_round_trip(void) {
   const char *dir = getenv("TMPDIR");
   sqlite3 *plain = NULL, *bconn = NULL, *sconn = NULL, *mem = NULL;
   ramus_db *db = NULL;
-  ramus_snapshot *snap = NULL;
+  ramus_snapshot *snap = NULL, *snap2 = NULL;
   ramus_branch *br = NULL;
   ramus_conn_options copts = {500};
   ramus_stats stats;
-  char name[256], attach[300];
+  char name[256], attach[300], flat[520];
 
   snprintf(path, sizeof path, "%s/ramus_c_api_test_%d.db", dir ? dir : "/tmp", (int)getpid());
   unlink(path);
+  snprintf(flat, sizeof flat, "%s.flat", path);
+  unlink(flat);
   CHECK(sqlite3_open_v2(path, &plain, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, "unix") == SQLITE_OK);
   CHECK(sqlite3_exec(plain,
                      "CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);"
@@ -79,6 +81,23 @@ static void api_round_trip(void) {
   CHECK(sqlite3_exec(mem, attach, NULL, NULL, NULL) == SQLITE_OK);
   CHECK(scalar(mem, "SELECT max(x) FROM s.t") == 1000);
 
+  /* Write on the branch, snapshot it (refused inside a write transaction),
+   * flatten the snapshot and read the file with stock SQLite. */
+  CHECK(sqlite3_exec(bconn, "BEGIN; DELETE FROM t WHERE x > 600", NULL, NULL, NULL) == SQLITE_OK);
+  CHECK(ramus_branch_snapshot(br, &snap2) == RAMUS_BUSY && snap2 == NULL);
+  CHECK(sqlite3_exec(bconn, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
+  CHECK(ramus_branch_snapshot(br, &snap2) == RAMUS_OK && snap2 != NULL);
+  CHECK(ramus_flatten(snap2, path) == RAMUS_MISUSE); /* never over the base */
+  CHECK(ramus_flatten(NULL, flat) == RAMUS_MISUSE);
+  CHECK(ramus_flatten(snap2, NULL) == RAMUS_MISUSE);
+  CHECK(ramus_flatten(snap2, flat) == RAMUS_OK);
+  ramus_snapshot_release(snap2);
+  CHECK(sqlite3_open_v2(flat, &plain, SQLITE_OPEN_READONLY, "unix") == SQLITE_OK);
+  CHECK(scalar(plain, "SELECT count(*) FROM t") == 600);
+  CHECK(scalar(plain, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check = 'ok'") == 1);
+  sqlite3_close(plain);
+  CHECK(scalar(sconn, "SELECT count(*) FROM t") == 1000); /* the base snapshot is unchanged */
+
   ramus_snapshot_release(snap); /* connections and the ATTACH keep it alive */
   CHECK(ramus_db_stats(db, &stats) == RAMUS_OK && stats.live_snapshots == 1 && stats.live_branches == 1);
   CHECK(scalar(sconn, "SELECT count(*) FROM t") == 1000);
@@ -90,6 +109,7 @@ static void api_round_trip(void) {
   CHECK(stats.live_snapshots == 0 && stats.live_branches == 0 && stats.overlay_bytes == 0);
   CHECK(ramus_db_close(db) == RAMUS_OK);
   unlink(path);
+  unlink(flat);
 }
 
 static int has_option(sqlite3 *db, const char *want) {

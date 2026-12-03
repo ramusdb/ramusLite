@@ -46,7 +46,10 @@ pub const Spec = struct {
     t2_rows: u32 = 300,
     /// Rows deleted at the end, so the file has free pages.
     deletes: u32 = 60,
+    auto_vacuum: AutoVacuum = .none,
 };
+
+pub const AutoVacuum = enum { none, full, incremental };
 
 /// Creates `path` (must not exist) with `spec`, through the `unix` VFS.
 pub fn create(gpa: Allocator, path: [:0]const u8, spec: Spec) !void {
@@ -55,6 +58,11 @@ pub fn create(gpa: Allocator, path: [:0]const u8, spec: Spec) !void {
     var buf: [64]u8 = undefined;
     try sql.exec(db, try std.fmt.bufPrintSentinel(&buf, "PRAGMA page_size={d}", .{spec.page_size}, 0));
     try sql.exec(db, "PRAGMA journal_mode=DELETE");
+    try sql.exec(db, switch (spec.auto_vacuum) {
+        .none => "PRAGMA auto_vacuum=NONE",
+        .full => "PRAGMA auto_vacuum=FULL",
+        .incremental => "PRAGMA auto_vacuum=INCREMENTAL",
+    });
     try sql.exec(db, "BEGIN");
     try sql.exec(db, schema);
 

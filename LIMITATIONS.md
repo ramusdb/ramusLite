@@ -8,7 +8,7 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L1 | Fuzzing on macOS | closed (works) |
 | L2 | ThreadSanitizer on macOS arm64 | mitigated (works, with gaps; re-run on Linux) |
 | L3 | Benchmark platform | open (macOS numbers taken; Linux re-run pending) |
-| L4 | `page_size` changes | open (by design) |
+| L4 | `page_size` changes | by design (refused by the VFS since VFS step 3) |
 | L5 | `getMut` lifetime checks are Debug-only and partial | open |
 | L6 | Panics in the model test are not shrunk | open |
 | L7 | Capacity slack after in-place truncation | accepted |
@@ -26,6 +26,8 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L19 | The base must not be written by anyone; changes are detected only at connection open | by design |
 | L20 | Base files: non-empty rollback-mode databases only; side files checked only at open | by design |
 | L21 | `test-tsan` compiles SQLite without `SQLITE_DEBUG` | accepted |
+| L22 | Scope of the differential SQL test (test 3) | open |
+| L23 | `ramus_flatten` writes the whole file; a crash leaves a temporary file | accepted |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -72,6 +74,12 @@ An overlay's page size is fixed by `Overlay.init`. A database whose page size
 changes (e.g. `PRAGMA page_size` followed by `VACUUM`, which rewrites the file
 with a new page size) cannot be represented by an existing overlay or its forks.
 The VFS must refuse such a change, or rebuild the branch from scratch.
+Since VFS step 3 the VFS refuses it: `PRAGMA page_size=N` with N different
+from the base's page size fails on a branch with "ramus: ..." (via
+`SQLITE_FCNTL_PRAGMA`), so a following `VACUUM` keeps the page size (test
+"pragmas: ..." in `src/vfs_tests/differential_test.zig`). The same check
+refuses `journal_mode` other than MEMORY and `locking_mode` other than
+EXCLUSIVE.
 
 ## L5. `getMut` lifetime checks are Debug-only and partial
 Rule: a `MutPage.data` slice is valid only until the next mutating operation
@@ -232,16 +240,54 @@ Rule for users: treat a base as immutable for the whole life of its
   only at `ramus_db_open`; a side file created later is not looked at (ramus
   never reads side files).
 * The base's page size is fixed for every branch (L4); a `PRAGMA page_size` +
-  `VACUUM` in a branch will be refused (step 3).
+  `VACUUM` in a branch is refused (VFS step 3).
 
 ## L21. `test-tsan` compiles SQLite without `SQLITE_DEBUG`
 Debug test builds define `SQLITE_DEBUG` so SQLite's internal asserts check how
 it uses our VFS. Under ThreadSanitizer this is turned off: with `SQLITE_DEBUG`
 SQLite's `testcase()` macro increments the global `sqlite3CoverageCounter`
 without synchronization (deliberately: it only defeats optimization), which
-TSan reports as a data race (seen in VFS step 2). `test-tsan` therefore checks
-SQLite's production code paths plus our code; `test` and `test-long` keep
-`SQLITE_DEBUG`.
+TSan reports as a data race (seen in VFS step 2). A suppression file for that
+one symbol was tried in step 3 (user's request): TSan then reports a second
+debug-only global, written by `sqlite3ParserTrace` on every parse, so
+suppressing symbol by symbol is not a single, stable exception and was
+dropped. `test-tsan` therefore checks SQLite's production code paths plus our
+code; `test` and `test-long` keep `SQLITE_DEBUG`.
+
+## L22. Scope of the differential SQL test (test 3)
+`src/vfs_tests/differential_test.zig` compares a branch with a stock `unix`
+copy of the same fixture under the same pragmas, statement by statement and
+byte by byte at the end. What it does not cover:
+* SQLite itself: both sides run the same SQLite build, so a SQLite bug that
+  behaves the same on both is invisible (by design: the test checks the VFS).
+* SQL features outside the generator: triggers, views, foreign keys,
+  AUTOINCREMENT, generated columns, FTS/R-tree, ATTACH inside the script,
+  `VACUUM INTO`, `PRAGMA writable_schema`. auto_vacuum, incremental_vacuum,
+  VACUUM, savepoints, conflict clauses and cache spills are covered.
+* Size: fixtures are small (about 0.3 to 10 MB depending on page size;
+  scripts grow them further). The > 1 GiB case is covered by the read test
+  only (test 2, `test-long`).
+* One connection per branch, one thread. Snapshots in the middle of a run
+  (forks between transactions) are step 4 (test 4).
+* Runs: `test` 15 seeds x 400 statements (every page size x auto_vacuum pair
+  once, cache sizes 10 / 100 / default); `test-long` 60 x 2000. A seed is
+  re-run with `-Dsql-seed=N -Dsql-ops=M`; a failure prints a minimized script
+  (ddmin, at most 3000 re-runs; a failure that needs the periodic state
+  checks to show is printed unminimized).
+* Checked by mutation during step 3: ignoring `xTruncate`, and dropping
+  overwrites of some pages, both fail the test and minimize to one statement
+  (`VACUUM`; a `DELETE`).
+
+## L23. `ramus_flatten` writes the whole file; a crash leaves a temporary file
+`ramus_flatten` writes every page 1..page_count (overlay, base or zeros) to
+`<path>.ramus-tmp-<id>`, fsyncs it (`F_FULLFSYNC` on macOS), renames it over
+`<path>` and fsyncs the directory. Cost is O(database size), not O(changes);
+unchanged base pages are copied with `pread`/`pwrite` (no reflink or
+`copy_file_range`). Free space is not checked in advance (a full disk gives
+`RAMUS_IOERR` and the temporary file is removed). If the process dies while
+writing, the temporary file stays behind; `path` itself is either the old file
+or the complete new one. Flattening over the base is refused
+(`RAMUS_MISUSE`, compared by device and inode).
 
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
@@ -259,3 +305,8 @@ SQLite's production code paths plus our code; `test` and `test-long` keep
 * 2026-12-03, VFS step 2 (read path, snapshots, tests 2 and 7, read
   microbenchmark): L19 (base never written; detection at connection open),
   L20 (base file requirements) and L21 (no `SQLITE_DEBUG` under TSan) added.
+* 2026-12-03, VFS step 3 (write path, pragma enforcement, `ramus_flatten`,
+  tests 3 and 6): L4 changed (page size changes are now refused by the VFS),
+  L20 updated (refusal implemented), L21 updated (TSan suppression tried and
+  dropped), L22 (scope of the differential SQL test) and L23 (flatten cost and
+  the leftover temporary file on a crash) added.

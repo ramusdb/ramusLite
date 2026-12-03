@@ -19,8 +19,18 @@
 //! as zeros, and a read past the end zero-fills and returns
 //! SQLITE_IOERR_SHORT_READ, as the VFS contract requires.
 //!
-//! Step 2: reads, locks (recorded, no-ops), file size. Writes come in step 3
-//! (until then `xWrite`/`xTruncate` on a branch fail with an I/O error).
+//! Writes (`xWrite`) must be whole, aligned pages: with journal_mode=MEMORY
+//! SQLite writes only database pages to the main file. A write past the end
+//! may leave holes, which read as zero pages. `xTruncate` shrinks or grows
+//! the branch (`Overlay.truncate`). `xSync` is a no-op (a branch lives in
+//! memory), locks are recorded and always granted (one connection per
+//! branch; snapshots never change).
+//!
+//! `SQLITE_FCNTL_PRAGMA` enforces what the design relies on: on a branch,
+//! journal_mode other than MEMORY (WAL included: with exclusive locking SQLite
+//! would allow WAL without shared memory), locking_mode=NORMAL and a page_size
+//! different from the current one (a following VACUUM would change it, L4)
+//! are refused with SQLITE_ERROR and a message. Queries without a value pass.
 
 const std = @import("std");
 const c = @import("sqlite.zig").c;
@@ -218,6 +228,7 @@ fn closeOurs(f: *File) void {
             registry.lock();
             defer registry.unlock();
             f.target.branch.file = null;
+            f.target.branch.conn = null;
         },
         .snapshot => f.target.snapshot.release(),
     }
@@ -349,13 +360,37 @@ pub fn readView(db: *const ramus.Db, ov: *const pagetable.Overlay, out: []u8, of
     return c.SQLITE_OK;
 }
 
-fn branchWrite(file: [*c]c.sqlite3_file, _: ?*const anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
-    debugLog("xWrite({d} bytes at {d}) on {s}: writes are not implemented yet (step 3)", .{ amt, offset, File.of(file).target.branch.name });
-    return c.SQLITE_IOERR_WRITE;
+fn branchWrite(file: [*c]c.sqlite3_file, buf: ?*const anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    const br = File.of(file).target.branch;
+    const ps = br.db.page_size;
+    if (amt != ps or @mod(offset, ps) != 0 or offset < 0) {
+        debugLog("xWrite({d} bytes at {d}) on {s}: not one whole page of {d} bytes", .{ amt, offset, br.name, ps });
+        return c.SQLITE_IOERR_WRITE;
+    }
+    const index: u64 = @intCast(@divExact(offset, ps));
+    if (index >= pagetable.max_pgno) return c.SQLITE_IOERR_WRITE;
+    const data = @as([*]const u8, @ptrCast(buf.?))[0..ps];
+    br.overlay.put(@intCast(index + 1), data) catch |e| return switch (e) {
+        error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
+        error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_WRITE,
+    };
+    return c.SQLITE_OK;
 }
 
-fn branchTruncate(_: [*c]c.sqlite3_file, _: c.sqlite3_int64) callconv(.c) c_int {
-    return c.SQLITE_IOERR_TRUNCATE;
+fn branchTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
+    const br = File.of(file).target.branch;
+    const ps = br.db.page_size;
+    if (size < 0 or @mod(size, ps) != 0) {
+        debugLog("xTruncate({d}) on {s}: not a multiple of the page size {d}", .{ size, br.name, ps });
+        return c.SQLITE_IOERR_TRUNCATE;
+    }
+    const pages = @divExact(size, ps);
+    if (pages > pagetable.max_pgno) return c.SQLITE_IOERR_TRUNCATE;
+    br.overlay.truncate(@intCast(pages)) catch |e| return switch (e) {
+        error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
+        error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_TRUNCATE,
+    };
+    return c.SQLITE_OK;
 }
 
 fn snapshotWrite(_: [*c]c.sqlite3_file, _: ?*const anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
@@ -395,15 +430,56 @@ fn xCheckReservedLock(_: [*c]c.sqlite3_file, res: [*c]c_int) callconv(.c) c_int 
     return c.SQLITE_OK;
 }
 
-fn xFileControl(_: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv(.c) c_int {
+fn xFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv(.c) c_int {
     switch (op) {
         c.SQLITE_FCNTL_VFSNAME => {
             const out: *[*c]u8 = @ptrCast(@alignCast(arg.?));
             out.* = c.sqlite3_mprintf("%s", name.ptr);
             return c.SQLITE_OK;
         },
+        c.SQLITE_FCNTL_PRAGMA => {
+            const f = File.of(file);
+            if (f.kind != .branch) return c.SQLITE_NOTFOUND;
+            const az: [*][*c]u8 = @ptrCast(@alignCast(arg.?));
+            const verdict = checkPragma(std.mem.span(az[1]), if (az[2] == null) null else std.mem.span(az[2]), f.db().page_size);
+            const msg = verdict orelse return c.SQLITE_NOTFOUND;
+            az[0] = c.sqlite3_mprintf("ramus: %s", msg.ptr);
+            return c.SQLITE_ERROR;
+        },
         else => return c.SQLITE_NOTFOUND,
     }
+}
+
+/// Null if the pragma may run, else why it is refused on a branch.
+pub fn checkPragma(pragma: []const u8, value: ?[]const u8, page_size: u32) ?[:0]const u8 {
+    const v = value orelse return null; // queries pass through
+    if (std.ascii.eqlIgnoreCase(pragma, "journal_mode")) {
+        if (std.ascii.eqlIgnoreCase(v, "memory")) return null;
+        return "a branch uses journal_mode=MEMORY; other journal modes (WAL, DELETE, TRUNCATE, PERSIST, OFF) are not supported";
+    }
+    if (std.ascii.eqlIgnoreCase(pragma, "locking_mode")) {
+        if (std.ascii.eqlIgnoreCase(v, "exclusive")) return null;
+        return "a branch uses locking_mode=EXCLUSIVE; locking_mode=NORMAL is not supported";
+    }
+    if (std.ascii.eqlIgnoreCase(pragma, "page_size")) {
+        const n = std.fmt.parseInt(i64, std.mem.trim(u8, v, " "), 10) catch return "page_size: not a number";
+        if (n == page_size) return null;
+        return "the page size of a branch is fixed by its base (a VACUUM would change it); page_size cannot be changed";
+    }
+    return null;
+}
+
+test "vfs: pragma checks" {
+    const t = std.testing;
+    try t.expect(checkPragma("journal_mode", null, 4096) == null);
+    try t.expect(checkPragma("journal_mode", "MEMORY", 4096) == null);
+    try t.expect(checkPragma("JOURNAL_MODE", "wal", 4096) != null);
+    try t.expect(checkPragma("journal_mode", "off", 4096) != null);
+    try t.expect(checkPragma("locking_mode", "Exclusive", 4096) == null);
+    try t.expect(checkPragma("locking_mode", "normal", 4096) != null);
+    try t.expect(checkPragma("page_size", "4096", 4096) == null);
+    try t.expect(checkPragma("page_size", "8192", 4096) != null);
+    try t.expect(checkPragma("cache_size", "10", 4096) == null);
 }
 
 fn xSectorSize(_: [*c]c.sqlite3_file) callconv(.c) c_int {

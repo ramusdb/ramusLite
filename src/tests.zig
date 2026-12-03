@@ -13,4 +13,7 @@ test {
     _ = @import("vfs_tests/smoke.zig");
     _ = @import("vfs_tests/read_test.zig");
     _ = @import("vfs_tests/snapshot_test.zig");
+    _ = @import("vfs_tests/sqlgen.zig");
+    _ = @import("vfs_tests/minimize.zig");
+    _ = @import("vfs_tests/differential_test.zig");
 }

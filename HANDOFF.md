@@ -39,7 +39,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro,
   branches (L4), `Branch.snapshot`, `Snapshot.flatten` (L23). Tests 3 and 6:
   `differential_test.zig` with `sqlgen.zig` and the ddmin `minimize.zig`
   (scope L22; mutation-checked).
-- step 4 STEP4_COMMIT: forks, full C API, diff, per-branch memory limit;
+- step 4 `a9a3a85`: forks, full C API, diff, per-branch memory limit;
   tests 4, 5, 9, 11. Details in "Step 4". Review stop: API review pending.
 
 ## Step 4 (2026-12-03)

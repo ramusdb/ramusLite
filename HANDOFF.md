@@ -40,7 +40,7 @@ truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro,
   one pthread mutex), `src/vfs.zig` (`readView`: `.page` memcpy, `.base`
   pread, `.zero`, `.eof` -> SHORT_READ; iocaps as `unix`), `src/os.c`.
   Tests 2 and 7; read microbenchmark `bench/vfs_read_bench.zig`.
-- step 3 (this commit, see `git log`): write path. `xWrite` (whole aligned
+- step 3 `95561fe`: write path. `xWrite` (whole aligned
   pages only, else IOERR_WRITE) -> `overlay.put`; `xTruncate` -> `truncate`;
   `xSync` no-op; locks recorded, no-ops. `SQLITE_FCNTL_PRAGMA` on a branch
   refuses journal_mode != MEMORY, locking_mode != EXCLUSIVE and page_size !=

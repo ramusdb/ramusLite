@@ -36,7 +36,7 @@ VFS phase:
   generates bindings with `addTranslateC` (import `sqlite_c`); "ramus" VFS
   registered via `SQLITE_EXTRA_INIT`, not default; test 1 (`smoke.zig`,
   `tests/c_api_test.c`, strict C99 against `libramus.a`).
-- step 2 (commit pending at time of writing): read path.
+- step 2 `3666323`: read path.
   `src/ramus.zig` (Zig API: `Db.open` with header/WAL/side-file checks and
   identity check at every connection open; ref-counted `Snapshot`; `Branch`
   with one read-write connection and the three pragmas; per-thread error

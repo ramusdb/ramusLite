@@ -425,6 +425,31 @@ pub const Overlay = struct {
         return if (pgno <= self.base_limit) .base else .zero;
     }
 
+    /// True iff this overlay holds page `pgno` and owns it exclusively: the
+    /// page and every node on its path have `refs == 1`, so `put`/`getMut` of
+    /// it allocates nothing and frees nothing. Read-only, O(tree height), no
+    /// allocation. Owner thread only (as every `Overlay` method). The answer
+    /// may turn from false to true at any time (another holder releases its
+    /// reference), never from true to false without an operation on this
+    /// overlay.
+    pub fn owns(self: *const Overlay, pgno: Pgno) bool {
+        assert(pgno != 0);
+        if (pgno > self.page_count) return false;
+        const idx = pgno - 1;
+        var node = self.root orelse return false;
+        var s = self.shift;
+        if (!fits(idx, s)) return false;
+        while (true) {
+            if (!isExclusive(&node.refs)) return false;
+            const bit = bitOf(digit(idx, s));
+            if (node.bitmap & bit == 0) return false;
+            const pos: u32 = @popCount(node.bitmap & (bit - 1));
+            if (s == 0) return isExclusive(&node.page(pos).refs);
+            node = node.child(pos);
+            s -= level_bits;
+        }
+    }
+
     /// The view of a page the tree does not hold.
     fn classify(self: *const Overlay, pgno: Pgno) Lookup {
         if (pgno > self.page_count) return .eof;

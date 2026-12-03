@@ -1,0 +1,6 @@
+diff_bench: Zig 0.17.1 fast, SQLite 3.54.1, Darwin arm64; median of 5 runs, warm OS cache
+superhero.sqlite: 58 pages x 4096 B, DELETE 0.1% of hero_power: 6 pages differ, 2 objects; diff.pages 0.003 ms, diff.tables 0.2 ms, dbstat scan of one side 0.1 ms
+formula_1.sqlite: 5459 pages x 4096 B, DELETE 0.1% of lapTimes: 843 pages differ, 3 objects; diff.pages 0.490 ms, diff.tables 15.7 ms, dbstat scan of one side 7.4 ms
+codebase_community.sqlite: 117534 pages x 4096 B, DELETE 0.1% of postHistory: 653 pages differ, 4 objects; diff.pages 0.543 ms, diff.tables 193.6 ms, dbstat scan of one side 90.9 ms
+european_football_2.sqlite: 583745 pages x 1024 B, DELETE 0.1% of Match: 70 pages differ, 5 objects; diff.pages 0.053 ms, diff.tables 315.9 ms, dbstat scan of one side 144.3 ms
+wrote bench/results/vfs/diff-Darwin-arm64.json

@@ -14,7 +14,10 @@
 //! new `Db`). Fixture page size, auto_vacuum mode and cache size follow from
 //! the seed. On failure the test prints the seed and a minimized script.
 //!
-//! `zig build test -Dsql-seed=N [-Dsql-ops=M]` re-runs one seed.
+//! `zig build test -Dsql-seed=N [-Dsql-ops=M]` re-runs one seed. Seeds run in
+//! parallel (one thread per core); `test-long` and `test-soak` print one
+//! progress line per seed. Intermediate state checks are sparser for 16 and
+//! 64 KiB pages (`checkEvery`); the end-of-run checks always run.
 //!
 //! Test 6 also covers: an unchanged snapshot flattens to the base's bytes;
 //! flatten refuses the base, replaces another file atomically and leaves no
@@ -23,6 +26,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const testing = std.testing;
 const c = @import("../sqlite.zig").c;
 const ramus = @import("../ramus.zig");
@@ -32,7 +36,7 @@ const sqlgen = @import("sqlgen.zig");
 const minimize = @import("minimize.zig").minimize;
 const test_options = @import("test_options");
 
-const Config = struct {
+pub const Config = struct {
     page_size: u32,
     auto_vacuum: fixtures.AutoVacuum,
     cache_size: i64,
@@ -40,7 +44,7 @@ const Config = struct {
 
 /// Every page size and auto_vacuum pair within 15 consecutive seeds; cache
 /// sizes from 10 pages (spills) to SQLite's default.
-fn configFor(seed: u64) Config {
+pub fn configFor(seed: u64) Config {
     const sizes = [_]u32{ 512, 1024, 4096, 16384, 65536 };
     const caches = [_]i64{ 10, 100, -2000 };
     return .{
@@ -51,7 +55,7 @@ fn configFor(seed: u64) Config {
 }
 
 /// One fixture with its ramus `Db` and a root snapshot to branch from.
-const Env = struct {
+pub const Env = struct {
     gpa: Allocator,
     cfg: Config,
     tmp: fixtures.Tmp,
@@ -62,7 +66,12 @@ const Env = struct {
     db: *ramus.Db,
     root: *ramus.Snapshot,
 
-    fn init(gpa: Allocator, cfg: Config) !Env {
+    pub fn init(gpa: Allocator, cfg: Config) !Env {
+        return initWith(gpa, cfg, std.heap.c_allocator);
+    }
+
+    /// `db_allocator` backs the `Db` (handles and overlay pages).
+    pub fn initWith(gpa: Allocator, cfg: Config, db_allocator: Allocator) !Env {
         var tmp = try fixtures.Tmp.init(gpa);
         errdefer tmp.deinit(gpa);
         const base = try tmp.file(gpa, "base.db");
@@ -74,15 +83,19 @@ const Env = struct {
         try fixtures.create(gpa, base, .{ .page_size = cfg.page_size, .seed = 11, .auto_vacuum = cfg.auto_vacuum });
         const base_bytes = try tmp.dir.dir.readFileAlloc(testing.io, "base.db", gpa, .unlimited);
         errdefer gpa.free(base_bytes);
-        const db = try ramus.Db.open(base, .{});
+        const db = try ramus.Db.open(base, .{ .allocator = db_allocator });
         errdefer db.close() catch unreachable;
         const root = try db.snapshot();
         return .{ .gpa = gpa, .cfg = cfg, .tmp = tmp, .base = base, .oracle = oracle, .flat = flat, .base_bytes = base_bytes, .db = db, .root = root };
     }
 
-    fn deinit(e: *Env) void {
+    pub fn deinit(e: *Env) void {
         const gpa = e.gpa;
         e.root.release();
+        // Test 11: with every handle gone, no overlay byte is left.
+        const st = e.db.stats();
+        if (st.overlay_bytes != 0 or st.branch_owned_bytes != 0)
+            std.debug.panic("leak: {d} overlay bytes ({d} owned by branches) after all handles closed", .{ st.overlay_bytes, st.branch_owned_bytes });
         e.db.close() catch |err| std.debug.panic("db close: {t} ({s})", .{ err, ramus.lastMessage() });
         // The base must be exactly as created: nothing writes to it.
         const now = e.tmp.dir.dir.readFileAlloc(testing.io, "base.db", gpa, .unlimited) catch @panic("re-reading the base");
@@ -104,20 +117,20 @@ const Failure = struct {
 };
 
 /// What one statement did on one connection.
-const Outcome = struct {
+pub const Outcome = struct {
     rc: c_int,
     msg: []u8,
     rows: std.ArrayList(u8),
     changes: i64,
     autocommit: c_int,
 
-    fn deinit(o: *Outcome, gpa: Allocator) void {
+    pub fn deinit(o: *Outcome, gpa: Allocator) void {
         gpa.free(o.msg);
         o.rows.deinit(gpa);
     }
 };
 
-fn execute(gpa: Allocator, db: *c.sqlite3, text: [:0]const u8) !Outcome {
+pub fn execute(gpa: Allocator, db: *c.sqlite3, text: [:0]const u8) !Outcome {
     var out: Outcome = .{ .rc = c.SQLITE_OK, .msg = &.{}, .rows = .empty, .changes = 0, .autocommit = 0 };
     errdefer out.rows.deinit(gpa);
     var st: ?*c.sqlite3_stmt = null;
@@ -157,7 +170,13 @@ fn execute(gpa: Allocator, db: *c.sqlite3, text: [:0]const u8) !Outcome {
 }
 
 /// Runs `text` on both connections; a description of the difference, if any.
-fn compareOne(gpa: Allocator, text: [:0]const u8, oracle: *c.sqlite3, branch: *c.sqlite3) !?[]u8 {
+pub fn compareOne(gpa: Allocator, text: [:0]const u8, oracle: *c.sqlite3, branch: *c.sqlite3) !?[]u8 {
+    return compareOutcome(gpa, text, oracle, branch, true);
+}
+
+/// `check_changes`: compare sqlite3_changes too (it keeps the count of the
+/// connection's latest INSERT/UPDATE/DELETE, so it means nothing after a query).
+fn compareOutcome(gpa: Allocator, text: [:0]const u8, oracle: *c.sqlite3, branch: *c.sqlite3, check_changes: bool) !?[]u8 {
     var want = try execute(gpa, oracle, text);
     defer want.deinit(gpa);
     var got = try execute(gpa, branch, text);
@@ -173,13 +192,13 @@ fn compareOne(gpa: Allocator, text: [:0]const u8, oracle: *c.sqlite3, branch: *c
             at, w.len, g.len, w[from..@min(w.len, at + 40)], g[from..@min(g.len, at + 40)],
         });
     }
-    if (want.changes != got.changes) return try std.fmt.allocPrint(gpa, "changes: oracle {d}, branch {d}", .{ want.changes, got.changes });
+    if (check_changes and want.changes != got.changes) return try std.fmt.allocPrint(gpa, "changes: oracle {d}, branch {d}", .{ want.changes, got.changes });
     if (want.autocommit != got.autocommit) return try std.fmt.allocPrint(gpa, "autocommit: oracle {d}, branch {d}", .{ want.autocommit, got.autocommit });
     return null;
 }
 
 /// Compares the whole database state of the two connections.
-fn compareState(gpa: Allocator, oracle: *c.sqlite3, other: *c.sqlite3) !?[]u8 {
+pub fn compareState(gpa: Allocator, oracle: *c.sqlite3, other: *c.sqlite3) !?[]u8 {
     const fixed = [_][:0]const u8{
         "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema",
         "PRAGMA integrity_check",
@@ -188,26 +207,31 @@ fn compareState(gpa: Allocator, oracle: *c.sqlite3, other: *c.sqlite3) !?[]u8 {
         "PRAGMA auto_vacuum",
         "SELECT name, path, pageno, pagetype, ncell, payload, unused, mx_payload FROM dbstat",
     };
-    for (fixed) |q| if (try compareOne(gpa, q, oracle, other)) |m| return try prefixed(gpa, q, m);
+    for (fixed) |q| if (try compareOutcome(gpa, q, oracle, other, false)) |m| return try prefixed(gpa, q, m);
     const ok = try sql.scalar(gpa, oracle, "PRAGMA integrity_check");
     defer gpa.free(ok);
     if (!std.mem.eql(u8, ok, "ok")) return try std.fmt.allocPrint(gpa, "the oracle fails integrity_check: {s}", .{ok});
     const tables = try sql.rows(gpa, oracle, "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name");
     defer sql.freeRows(gpa, tables);
     for (tables) |name| {
-        const q = try std.fmt.allocPrintSentinel(gpa, "SELECT * FROM \"{s}\"", .{name}, 0);
+        // sqlite_stat1 is compared as a set: ANALYZE inserts its rows in the
+        // order of the connection's in-memory schema hash, which depends on
+        // when the connection last loaded the schema (an error path that
+        // rolls back can reload it), not on the database.
+        const order = if (std.mem.eql(u8, name, "sqlite_stat1")) " ORDER BY 1, 2, 3" else "";
+        const q = try std.fmt.allocPrintSentinel(gpa, "SELECT * FROM \"{s}\"{s}", .{ name, order }, 0);
         defer gpa.free(q);
-        if (try compareOne(gpa, q, oracle, other)) |m| return try prefixed(gpa, q, m);
+        if (try compareOutcome(gpa, q, oracle, other, false)) |m| return try prefixed(gpa, q, m);
     }
     return null;
 }
 
-fn prefixed(gpa: Allocator, query: []const u8, msg: []u8) ![]u8 {
+pub fn prefixed(gpa: Allocator, query: []const u8, msg: []u8) ![]u8 {
     defer gpa.free(msg);
     return std.fmt.allocPrint(gpa, "state check \"{s}\": {s}", .{ query, msg });
 }
 
-fn setPragmas(db: *c.sqlite3, cache_size: i64) !void {
+pub fn setPragmas(db: *c.sqlite3, cache_size: i64) !void {
     try sql.exec(db, "PRAGMA locking_mode=EXCLUSIVE");
     try sql.exec(db, "PRAGMA journal_mode=MEMORY");
     try sql.exec(db, "PRAGMA temp_store=MEMORY");
@@ -222,7 +246,7 @@ fn run(env: *Env, stmts: []const [:0]const u8, check_every: usize) !?Failure {
     const gpa = env.gpa;
     try env.tmp.dir.dir.writeFile(testing.io, .{ .sub_path = "oracle.db", .data = env.base_bytes });
 
-    const branch = try env.root.branch();
+    const branch = try env.root.branch(.{});
     var branch_open = true;
     defer if (branch_open) branch.close() catch |e| std.debug.panic("branch close: {t} ({s})", .{ e, ramus.lastMessage() });
     var bconn: ?*c.sqlite3 = try branch.open(.{ .cache_size = env.cfg.cache_size });
@@ -300,15 +324,30 @@ const Repro = struct {
     }
 };
 
-fn runSeed(gpa: Allocator, seed: u64, ops: usize) !void {
+/// Statements between intermediate full-state checks: fewer checks for large
+/// pages, where one check (every table, dbstat) dominates the run time. The
+/// end-of-run checks (full state, byte-level flatten) always run.
+fn checkEvery(page_size: u32) usize {
+    return if (page_size >= 65536) 400 else if (page_size >= 16384) 100 else 50;
+}
+
+fn runSeed(gpa: Allocator, seed: u64, ops: usize, pool: ?*SeedPool) !void {
     const cfg = configFor(seed);
     var env = try Env.init(gpa, cfg);
     defer env.deinit();
     var script = try sqlgen.generate(gpa, seed, ops, cfg.page_size);
     defer script.deinit();
-    const check_every = 50;
-    const failure = (try run(&env, script.stmts, check_every)) orelse return;
+    const t0 = Io.Timestamp.now(testing.io, .awake).toNanoseconds();
+    const failure = (try run(&env, script.stmts, checkEvery(cfg.page_size))) orelse {
+        if (test_options.long) {
+            const ms = @divTrunc(Io.Timestamp.now(testing.io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
+            std.debug.print("sql seed {d}/{d}: page_size={d} auto_vacuum={t} cache_size={d} ops={d} ok in {d} ms\n", .{ seed, test_options.sql_seeds, cfg.page_size, cfg.auto_vacuum, cfg.cache_size, ops, ms });
+        }
+        return;
+    };
     defer gpa.free(failure.msg);
+    // In a parallel run only the first failing seed prints its report.
+    if (pool) |p| if (p.failed_seed.cmpxchgStrong(std.math.maxInt(u64), seed, .acq_rel, .acquire) != null) return error.TestUnexpectedResult;
 
     var at_buf: [32]u8 = undefined;
     const at = if (failure.at) |i| try std.fmt.bufPrint(&at_buf, "statement {d}", .{i}) else "end of run";
@@ -350,10 +389,52 @@ fn runSeed(gpa: Allocator, seed: u64, ops: usize) !void {
 
 test "differential: random SQL on a branch matches a unix copy, byte for byte" {
     const gpa = testing.allocator;
-    if (test_options.sql_seed) |seed| return runSeed(gpa, seed, test_options.sql_ops);
-    var seed: u64 = 0;
-    while (seed < test_options.sql_seeds) : (seed += 1) try runSeed(gpa, seed, test_options.sql_ops);
+    if (test_options.sql_seed) |seed| return runSeed(gpa, seed, test_options.sql_ops, null);
+    const seeds = test_options.sql_seeds;
+    if (seeds == 0) return;
+    // Seeds are independent (each has its own fixture, db, branch and
+    // oracle), so they run on one thread per core.
+    const n_threads: usize = @intCast(@min(seeds, std.Thread.getCpuCount() catch 1));
+    var pool: SeedPool = .{ .seeds = seeds, .ops = test_options.sql_ops };
+    const threads = try gpa.alloc(std.Thread, n_threads);
+    defer gpa.free(threads);
+    var started: usize = 0;
+    defer for (threads[0..started]) |t| t.join();
+    for (threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, SeedPool.worker, .{ &pool, gpa });
+        started += 1;
+    }
+    for (threads[0..started]) |t| t.join();
+    started = 0;
+    if (pool.first_error) |e| {
+        std.debug.print("SQL differential test: seed {d} failed ({t})\n", .{ pool.failed_seed.load(.acquire), e });
+        return e;
+    }
 }
+
+const SeedPool = struct {
+    seeds: u64,
+    ops: usize,
+    next: std.atomic.Value(u64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    failed_seed: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    first_error: ?anyerror = null,
+
+    fn worker(p: *SeedPool, gpa: Allocator) void {
+        while (!p.stop.load(.acquire)) {
+            const seed = p.next.fetchAdd(1, .monotonic);
+            if (seed >= p.seeds) return;
+            runSeed(gpa, seed, p.ops, p) catch |e| {
+                // A failure claims failed_seed in runSeed; an infrastructure
+                // error may not have: claim it here.
+                _ = p.failed_seed.cmpxchgStrong(std.math.maxInt(u64), seed, .acq_rel, .acquire);
+                if (p.failed_seed.load(.acquire) == seed) p.first_error = e;
+                p.stop.store(true, .release);
+                return;
+            };
+        }
+    }
+};
 
 // --- test 6: flatten -------------------------------------------------------------------
 
@@ -379,7 +460,7 @@ test "flatten: refuses the base, replaces another file, leaves no temporary file
 
     // A branch with changes, flattened over an existing unrelated file.
     try env.tmp.dir.dir.writeFile(testing.io, .{ .sub_path = "flat.db", .data = "not a database" });
-    const branch = try env.root.branch();
+    const branch = try env.root.branch(.{});
     defer branch.close() catch unreachable;
     {
         const conn = try branch.open(.{});
@@ -411,7 +492,7 @@ test "pragmas: a branch rejects journal_mode, locking_mode and page_size changes
     const gpa = testing.allocator;
     var env = try Env.init(gpa, .{ .page_size = 4096, .auto_vacuum = .none, .cache_size = -2000 });
     defer env.deinit();
-    const branch = try env.root.branch();
+    const branch = try env.root.branch(.{});
     defer branch.close() catch unreachable;
     const conn = try branch.open(.{});
     defer sql.close(conn);
@@ -454,4 +535,49 @@ test "pragmas: a branch rejects journal_mode, locking_mode and page_size changes
     const ok = try sql.scalar(gpa, conn, "PRAGMA integrity_check");
     defer gpa.free(ok);
     try testing.expectEqualStrings("ok", ok);
+}
+
+test "flatten: error paths remove the temporary file and leave the target as it was" {
+    const gpa = testing.allocator;
+    var env = try Env.init(gpa, .{ .page_size = 1024, .auto_vacuum = .none, .cache_size = -2000 });
+    defer env.deinit();
+    const dir = env.tmp.dir.dir;
+
+    // 1. A write failure in the middle of the file.
+    try dir.writeFile(testing.io, .{ .sub_path = "flat.db", .data = "previous contents" });
+    ramus.test_flatten_fail_at = 3 * 1024;
+    try testing.expectError(error.Io, env.root.flatten(env.flat));
+    try testing.expect(ramus.test_flatten_fail_at == null); // the hook fired
+    try testing.expect(std.mem.indexOf(u8, ramus.lastMessage(), "injected") != null);
+    {
+        const now = try dir.readFileAlloc(testing.io, "flat.db", gpa, .unlimited);
+        defer gpa.free(now);
+        try testing.expectEqualStrings("previous contents", now);
+    }
+    try expectNoTempFiles(dir);
+
+    // 2. The rename fails: the target is a directory.
+    try dir.createDir(testing.io, "flatdir", .default_dir);
+    const target = try env.tmp.file(gpa, "flatdir");
+    defer gpa.free(target);
+    try testing.expectError(error.Io, env.root.flatten(target));
+    try testing.expect(std.mem.indexOf(u8, ramus.lastMessage(), "rename") != null);
+    try expectNoTempFiles(dir);
+
+    // 3. A changed base is refused before anything is written (no temp file).
+    // (The base is restored afterwards: Env.deinit checks its bytes.)
+    try testing.expectEqual(@as(usize, 0), env.db.stats().live_branches);
+    try dir.writeFile(testing.io, .{ .sub_path = "base.db", .data = env.base_bytes });
+    try testing.expectError(error.Format, env.root.flatten(env.flat));
+    try expectNoTempFiles(dir);
+}
+
+fn expectNoTempFiles(dir: std.Io.Dir) !void {
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| {
+        if (std.mem.indexOf(u8, entry.name, ".ramus-tmp-") != null) {
+            std.debug.print("temporary file left behind: {s}\n", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }

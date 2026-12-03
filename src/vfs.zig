@@ -127,11 +127,11 @@ const sector_size = 4096;
 const branch_methods: c.sqlite3_io_methods = .{
     .iVersion = 1, // no shared memory (WAL), no xFetch (memory-mapped I/O)
     .xClose = branchClose,
-    .xRead = xRead,
+    .xRead = branchRead,
     .xWrite = branchWrite,
     .xTruncate = branchTruncate,
-    .xSync = xSync,
-    .xFileSize = xFileSize,
+    .xSync = branchSync,
+    .xFileSize = branchFileSize,
     .xLock = xLock,
     .xUnlock = xUnlock,
     .xCheckReservedLock = xCheckReservedLock,
@@ -229,6 +229,7 @@ fn closeOurs(f: *File) void {
             defer registry.unlock();
             f.target.branch.file = null;
             f.target.branch.conn = null;
+            f.target.branch.connectionClosed();
         },
         .snapshot => f.target.snapshot.release(),
     }
@@ -370,11 +371,7 @@ fn branchWrite(file: [*c]c.sqlite3_file, buf: ?*const anyopaque, amt: c_int, off
     const index: u64 = @intCast(@divExact(offset, ps));
     if (index >= pagetable.max_pgno) return c.SQLITE_IOERR_WRITE;
     const data = @as([*]const u8, @ptrCast(buf.?))[0..ps];
-    br.overlay.put(@intCast(index + 1), data) catch |e| return switch (e) {
-        error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
-        error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_WRITE,
-    };
-    return c.SQLITE_OK;
+    return br.vfsWrite(@intCast(index + 1), data);
 }
 
 fn branchTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
@@ -386,11 +383,31 @@ fn branchTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) 
     }
     const pages = @divExact(size, ps);
     if (pages > pagetable.max_pgno) return c.SQLITE_IOERR_TRUNCATE;
-    br.overlay.truncate(@intCast(pages)) catch |e| return switch (e) {
-        error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
-        error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_TRUNCATE,
-    };
-    return c.SQLITE_OK;
+    return br.vfsTruncate(@intCast(pages));
+}
+
+/// A poisoned branch fails every I/O call with an SQLITE_IOERR code: SQLite
+/// answers I/O errors by stopping (its pager enters the error state and
+/// the statement fails), which is what a branch whose contents cannot be
+/// trusted needs. SQLITE_CORRUPT is not a VFS method result in SQLite's
+/// contract and would be reported as a damaged page.
+fn branchRead(file: [*c]c.sqlite3_file, buf: ?*anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    const br = File.of(file).target.branch;
+    br.checkOwner("xRead");
+    if (br.isPoisoned()) return c.SQLITE_IOERR_READ;
+    return xRead(file, buf, amt, offset);
+}
+
+fn branchSync(file: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
+    const br = File.of(file).target.branch;
+    if (br.isPoisoned()) return c.SQLITE_IOERR_FSYNC;
+    br.endRollbackWindow();
+    return c.SQLITE_OK; // nothing is durable: a branch lives in memory
+}
+
+fn branchFileSize(file: [*c]c.sqlite3_file, size: [*c]c.sqlite3_int64) callconv(.c) c_int {
+    if (File.of(file).target.branch.isPoisoned()) return c.SQLITE_IOERR_FSTAT;
+    return xFileSize(file, size);
 }
 
 fn snapshotWrite(_: [*c]c.sqlite3_file, _: ?*const anyopaque, _: c_int, _: c.sqlite3_int64) callconv(.c) c_int {
@@ -445,6 +462,17 @@ fn xFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv(
             const msg = verdict orelse return c.SQLITE_NOTFOUND;
             az[0] = c.sqlite3_mprintf("ramus: %s", msg.ptr);
             return c.SQLITE_ERROR;
+        },
+        c.SQLITE_FCNTL_SYNC, c.SQLITE_FCNTL_COMMIT_PHASETWO => {
+            // The end of a rollback (FCNTL_SYNC is sent after every rollback
+            // that wrote to the file, whatever `synchronous` is) or of a
+            // commit. NOTFOUND keeps SQLite's default handling.
+            const f = File.of(file);
+            if (f.kind == .branch) {
+                if (f.target.branch.isPoisoned()) return c.SQLITE_IOERR_FSYNC;
+                f.target.branch.endRollbackWindow();
+            }
+            return c.SQLITE_NOTFOUND;
         },
         else => return c.SQLITE_NOTFOUND,
     }

@@ -13,11 +13,11 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L6 | Panics in the model test are not shrunk | open |
 | L7 | Capacity slack after in-place truncation | accepted |
 | L8 | 32-bit reference counts | accepted |
-| L9 | `diff` does not list pages held by neither overlay | by design |
+| L9 | `diff` does not list pages held by neither overlay | by design (`ramus_diff` derives them, VFS step 4) |
 | L10 | Two allocations per new page | closed (measured in step 4: minor) |
 | L11 | `stats` is a snapshot under concurrency | accepted |
 | L12 | `get` / iterator slices are not lifetime-checked | open |
-| L13 | Single-owner `Overlay` and `Snapshot` rules are not enforced | open |
+| L13 | Single-owner `Overlay` and `Snapshot` rules are not enforced | open (branches: Debug owner-thread check since VFS step 4, L28) |
 | L14 | Freed memory is poisoned in safety builds | accepted |
 | L15 | Concurrent `Snapshot.fork` contends on the root reference count | open (accepted for now; revisit if VFS profile shows it) |
 | L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (keep 64-way; remedy is flattening) |
@@ -27,7 +27,14 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L20 | Base files: non-empty rollback-mode databases only; side files checked only at open | by design |
 | L21 | `test-tsan` compiles SQLite without `SQLITE_DEBUG` | accepted |
 | L22 | Scope of the differential SQL test (test 3) | open |
-| L23 | `ramus_flatten` writes the whole file; a crash leaves a temporary file | accepted |
+| L23 | `ramus_flatten` writes the whole file; a crash leaves a temporary file | accepted (error paths remove it, tested in VFS step 4) |
+| L24 | The memory limit bounds one branch, not the process; it can be passed by one rollback | by design (db-wide cap: idea) |
+| L25 | A write failing during SQLite's rollback poisons the branch | open (OOM coverage in VFS step 5) |
+| L26 | WAL-format bases are rejected even without a `-wal` file | idea (not implemented) |
+| L27 | `ramus_diff_tables` reads every page of both snapshots (dbstat) | accepted (cost measured) |
+| L28 | The owner-thread check is Debug-only | accepted |
+| L29 | SQLite's own behavior after SQLITE_FULL from the VFS | accepted (documented in ramus.h) |
+| L30 | Byte comparison with an oracle file holds only up to freelist leftovers after a rolled-back spill | accepted (fork test compares freelist-aware) |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -118,6 +125,13 @@ one branch truncated, or grew leaving holes. Listing them one by one could mean
 billions of callbacks (a write to pgno 4294967294), so `diff` returns both
 branches' bounds and the caller derives those ranges.
 
+VFS step 4: `ramus_diff` (`src/diff.zig`) is that caller. It adds the ranges
+where the bounds alone make the views differ (between the two `base_limit`s
+up to the shorter `page_count`, and past the shorter `page_count`) and checks
+every candidate by content, so it reports exactly the pages whose bytes differ
+in the flattened files. Its cost includes those ranges: proportional to the
+size difference after a truncation, not only to the pages held.
+
 ## L10. Two allocations per new page
 A page is a small header (`refs`, data pointer) plus a separately allocated
 buffer of exactly `page_size` bytes aligned to `min(page_size, 4096)`. One
@@ -147,6 +161,11 @@ snapshot's own methods; forks may outlive it. Nothing checks these rules (no
 owner-thread id); a violation is a data race that TSan can catch in tests.
 `Snapshot.overlay()` returns `*const Overlay` for read-only use (`diff`,
 `iterate`, `verify`); casting away `const` to mutate it is undefined behavior.
+
+VFS step 4: a `ramus_branch` with an open connection records the thread that
+opened it; in Debug builds every owner call and VFS call from another thread
+aborts with a message naming both threads (L28). The page table itself still
+has no check.
 
 ## L14. Freed memory is poisoned in safety builds
 With `std.debug.runtime_safety` on, every freed node and page (header and
@@ -267,8 +286,11 @@ byte by byte at the end. What it does not cover:
 * Size: fixtures are small (about 0.3 to 10 MB depending on page size;
   scripts grow them further). The > 1 GiB case is covered by the read test
   only (test 2, `test-long`).
-* One connection per branch, one thread. Snapshots in the middle of a run
-  (forks between transactions) are step 4 (test 4).
+* One connection per branch, one thread. Forks between transactions are
+  covered by test 4 (`src/vfs_tests/fork_test.zig`: random trees of branches,
+  each against its own oracle, byte-identical at the end up to freelist
+  leftovers, L30); the memory limit
+  by its own differential test (`limit_test.zig`, logical comparison, L24).
 * Runs: `test` 15 seeds x 400 statements (every page size x auto_vacuum pair
   once, cache sizes 10 / 100 / default); `test-long` 60 x 2000. A seed is
   re-run with `-Dsql-seed=N -Dsql-ops=M`; a failure prints a minimized script
@@ -288,6 +310,121 @@ unchanged base pages are copied with `pread`/`pwrite` (no reflink or
 writing, the temporary file stays behind; `path` itself is either the old file
 or the complete new one. Flattening over the base is refused
 (`RAMUS_MISUSE`, compared by device and inode).
+
+VFS step 4: every error path (a write error, a failed fsync, a failed rename,
+a base changed on disk) removes the temporary file and leaves `path` as it
+was; tested with an injected write failure, a rename onto a directory and a
+rewritten base (`differential_test.zig`, "flatten: error paths ..."). Only a
+crash leaves the temporary file.
+
+## L24. The memory limit bounds one branch, not the process
+`ramus_branch_options.memory_limit` / `ramus_branch_set_limit` limit the
+overlay bytes a branch owns (pages and nodes no other handle shares). Limits:
+* It bounds what one branch adds, not the process total. After a fork the
+  parent's pages are shared, owned by neither side, so parent and child can
+  each allocate up to their limits again. Total overlay memory is roughly
+  (sum of the limits of branches that write) + shared pages
+  (`ramus_db_stats().overlay_bytes`).
+* Overshoot: from a refused write until SQLite's rollback has finished, writes
+  are not limited, because a rollback can need new pages (pages truncated or
+  added in the transaction). Inside that window a rewrite of an unowned page
+  with unchanged bytes is a no-op, so only real restorations allocate. Tree
+  nodes copied by a write are counted after it (a few hundred bytes). In the
+  differential limit test the largest excess over the limit was 192 bytes
+  after a refusal and 0 without one (`test`, 8 seeds x 300).
+* The check before a refusal re-measures exactly (walks the branch's tree,
+  O(pages)); measure before caching (agreed).
+* Idea, not implemented: a db-wide cap (on `ramus_db`) on total overlay bytes,
+  checked against the shared `Counting` total, for a process-level bound.
+
+## L25. A write failing during SQLite's rollback poisons the branch
+After a refused or failed write the branch is in the rollback window; if a
+write fails inside it (in practice: out of memory while SQLite replays its
+in-memory journal, which ignores errors on that path), the rollback is
+incomplete. The branch is then poisoned: its connection's file operations
+fail with SQLITE_IOERR_*, `ramus_branch_snapshot` / `_fork` / `_open` return
+RAMUS_CORRUPT, stats report it, only closing works. SQLITE_IOERR was chosen
+over SQLITE_CORRUPT because the pager answers VFS I/O errors by entering its
+error state, and SQLITE_CORRUPT is not a VFS method result in SQLite's
+contract. Coverage of the OOM-during-replay path comes with the step-5 OOM
+tests (failing allocator); step 4 has no test that reaches it.
+
+## L26. WAL-format bases are rejected even without a `-wal` file
+A base whose header says WAL (bytes 18-19 = 2) is refused with RAMUS_FORMAT
+(L20). Idea, not implemented (user, 2026-12-03): accept it when no `-wal` file
+exists or it is empty, by presenting header bytes 18-19 as 1 in the page-1
+view; the base file itself stays untouched.
+
+## L27. `ramus_diff_tables` reads every page of both snapshots
+The first version maps pages to objects with `dbstat` on a read-only
+connection to each snapshot, so its cost is two full reads of the database
+whatever the size of the change. Measured (`bench/diff_bench.zig`,
+ReleaseFast, macOS arm64, warm cache, median of 5; a branch deleting 0.1% of
+the largest table's rows; `bench/results/vfs/diff-Darwin-arm64.json`):
+european_football_2 (598 MB, 583,745 pages of 1 KiB, the largest database):
+`ramus_diff` 0.06 ms, `ramus_diff_tables` 316 ms (one dbstat scan: 144 ms);
+codebase_community (481 MB, 4 KiB pages): 0.5 ms / 194 ms (91 ms);
+formula_1 (22 MB): 0.5 ms / 16 ms (7 ms). Classification: b-tree pages by owner,
+overflow pages as (owner, "overflow"), freelist pages by walking the trunk
+chain, pointer-map pages by position, and "other" for the lock-byte page,
+unclaimed pages and page 1 when only its 100-byte header differs (every
+commit bumps the change counter). If the cost matters, the remedy is a walker
+that reads only interior pages, with `dbstat` kept as the test oracle.
+
+## L28. The owner-thread check is Debug-only
+A branch with an open connection belongs to the thread that opened it (the
+fork guard relies on single ownership). Debug builds check it in every owner
+call and VFS call and abort with a clear message; release builds do not
+check (a violation is a data race). Tested with a hook that counts instead of
+aborting (`limit_test.zig`, "owner thread").
+
+## L29. SQLite's own behavior after SQLITE_FULL from the VFS
+Facts from SQLite 3.54.1 that the memory limit relies on or exposes:
+* SQLITE_FULL from xWrite always ends in a rollback of the whole transaction:
+  a failed spill puts the pager in its error state (a statement rollback then
+  fails and escalates), a failed commit rolls back, a failed savepoint
+  playback (ROLLBACK TO, statement rollback) escalates through
+  `sqlite3RollbackAll`. The rollback runs at the end of the statement, or
+  when the last statement holding pages ends (with `sqlite3_close_v2`: when
+  the zombie connection really closes). Every rollback ends with
+  SQLITE_FCNTL_SYNC, sent whatever `synchronous` is (only xSync is skipped
+  with `synchronous=OFF`), which closes the window; tested under OFF, NORMAL,
+  FULL and EXTRA.
+* COMMIT can fail with SQLITE_FULL at the limit; the transaction is then
+  rolled back. A RELEASE that would commit and fails leaves the connection in
+  a transaction that is already rolled back (OP_Savepoint restores
+  autocommit=0), as on a full disk; the caller issues ROLLBACK.
+* After such an error SQLite may reload the connection's schema, and ANALYZE
+  writes `sqlite_stat1` rows in the in-memory schema's hash order: rowids in
+  `sqlite_stat1` can then differ from a connection that took another path.
+  The tests compare `sqlite_stat1` as a set.
+
+## L30. Byte comparison with an oracle file holds only up to freelist leftovers after a rolled-back spill
+Found by `test-long` in VFS step 4 (fork tree seed 3: page size 16384, no
+auto_vacuum, cache_size 100). Branch 100 ended with a transaction open
+(`SAVEPOINT` at statement 15, writes at 16 to 18); after the final ROLLBACK
+the logical state matched the oracle, but the flattened file differed from the
+oracle file in 5 freelist pages.
+* Verified: the branch never wrote those pages; the oracle connection did
+  (it spilled pages the branch's connection kept in cache), and the rollback
+  returned them to the freelist with the spilled bytes in them. A second
+  stock `unix` connection running the same statements on another copy of the
+  same oracle file also differed from the first one (first difference at byte
+  1,474,560, inside the free pages). So two plain SQLite connections disagree
+  too: this is not a VFS difference.
+* Not traced: why two connections with the same statements and cache_size
+  spill different pages (cache state at fork time; pcache internals).
+* What it means: the content of a freelist leaf page, and the tail of a trunk
+  page past its leaf list, are undefined in SQLite's file format; a file
+  compare that includes them can fail without any bug.
+* Handling: the fork test compares files freelist-aware (`compareFiles` in
+  `src/vfs_tests/fork_test.zig`): page 1, the trunk chain and the leaf lists
+  must be identical, every used page byte-identical, and only freelist page
+  bodies may differ; the run reports how many branches needed this
+  (`test-long`, 20 seeds x 3000 actions: 2 of 447 branches, seed 3 with 5
+  pages and seed 14 with 7; the other 445 byte-identical). Unit-tested. The single-branch differential
+  test (test 3) keeps its strict byte compare: it has never hit this (60 x
+  2000 in `test-long`).
 
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
@@ -310,3 +447,10 @@ or the complete new one. Flattening over the base is refused
   L20 updated (refusal implemented), L21 updated (TSan suppression tried and
   dropped), L22 (scope of the differential SQL test) and L23 (flatten cost and
   the leftover temporary file on a crash) added.
+* 2026-12-03, VFS step 4 (forks, full C API, diff, memory limit, tests 4, 5,
+  9, 11): L24 (memory limit scope and overshoot; db-wide cap idea), L25
+  (poisoned branch), L26 (WAL-base idea), L27 (diff_tables cost), L28
+  (Debug-only owner check), L29 (SQLite behavior after SQLITE_FULL) and L30
+  (freelist leftovers in byte comparisons, found by `test-long`) added;
+  L9 (handled by `ramus_diff`), L13 (owner check for branches), L22 (forks
+  now covered) and L23 (error paths tested) changed.

@@ -109,7 +109,7 @@ test "snapshot: ATTACH by URI is read-only; a branch cannot be attached; busy ca
     try testing.expectEqual(c.SQLITE_READONLY, c.sqlite3_exec(mem, "INSERT INTO s.t1(a) VALUES (1)", null, null, null));
 
     // A branch: not attachable, whether or not its own connection is open.
-    const br = try snap.branch();
+    const br = try snap.branch(.{});
     defer br.close() catch unreachable;
     const branch_uri = try std.fmt.bufPrintSentinel(&stmt_buf, "ATTACH 'file:{s}?vfs=ramus' AS b", .{br.name}, 0);
     try testing.expect(c.sqlite3_exec(mem, branch_uri, null, null, null) != c.SQLITE_OK);
@@ -154,7 +154,7 @@ fn churner(s: *Shared) void {
         // with a connection, and a second connection on the shared snapshot.
         const other = s.db.snapshot() catch |e| return s.failed("db.snapshot", e);
         defer other.release();
-        const br = s.snap.branch() catch |e| return s.failed("branch", e);
+        const br = s.snap.branch(.{}) catch |e| return s.failed("branch", e);
         defer br.close() catch |e| s.failed("branch.close", e);
         if (i % 2 == 0) {
             const conn = br.open(.{}) catch |e| return s.failed("branch.open", e);

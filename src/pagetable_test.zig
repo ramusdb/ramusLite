@@ -228,7 +228,15 @@ const Harness = struct {
             .put => |o| {
                 if (!h.live(o.slot)) return;
                 fillPattern(o.val, h.scratch);
+                // `owns` is exactly "this put allocates and frees nothing".
+                const valid = o.pgno != 0 and o.pgno <= pt.max_pgno;
+                const owned = valid and h.ovs[o.slot].?.owns(o.pgno);
+                const allocs0 = h.counting.allocCount();
+                const frees0 = h.counting.freeCount();
                 try h.ovs[o.slot].?.put(o.pgno, h.scratch);
+                const quiet_put = h.counting.allocCount() == allocs0 and h.counting.freeCount() == frees0;
+                if (owned != quiet_put) return h.fail("slot {d} pgno {d}: owns() = {}, but the put allocated/freed {d}/{d}", .{ o.slot, o.pgno, owned, h.counting.allocCount() - allocs0, h.counting.freeCount() - frees0 });
+                if (!h.ovs[o.slot].?.owns(o.pgno)) return h.fail("slot {d} pgno {d}: not owned right after a put", .{ o.slot, o.pgno });
                 try h.models[o.slot].?.put(o.pgno, h.scratch);
             },
             .mut => |o| try h.applyMut(o.slot, o.pgno, o.val),
@@ -338,6 +346,11 @@ const Harness = struct {
             seen += 1;
         }
         if (seen != model.pages.count()) return h.fail("slot {d}: {d} pages, model {d}", .{ slot, seen, model.pages.count() });
+        // owns() agrees with the owned/shared split of stats().
+        var owned: usize = 0;
+        var it2 = ov.iterate();
+        while (it2.next()) |e| owned += @intFromBool(ov.owns(e.pgno));
+        if (owned != ov.stats().pages_owned) return h.fail("slot {d}: owns() true for {d} pages, stats().pages_owned = {d}", .{ slot, owned, ov.stats().pages_owned });
         // `get` on the bounds and around them.
         const probes = [_]u32{ 1, 2, model.base_limit, model.base_limit +| 1, model.page_count, model.page_count +| 1, pt.max_pgno };
         for (probes) |p| if (p != 0 and p <= pt.max_pgno) try h.expectView(slot, p);

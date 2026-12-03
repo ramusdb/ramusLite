@@ -46,7 +46,7 @@ test "read: empty-overlay branch and snapshot match the unix VFS for every page 
         try testing.expectEqual(ps, db.page_size);
         const snap = try db.snapshot();
         defer snap.release();
-        const br = try snap.branch();
+        const br = try snap.branch(.{});
         defer br.close() catch unreachable;
 
         const unix_conn = try sql.open(path, c.SQLITE_OPEN_READONLY, "unix");
@@ -148,7 +148,7 @@ test "read: overlay pages, holes and the end of file through xRead" {
     defer db.close() catch unreachable;
     const snap = try db.snapshot();
     defer snap.release();
-    const br = try snap.branch();
+    const br = try snap.branch(.{});
     defer br.close() catch unreachable;
 
     // Page 3 held by the overlay with marker bytes; the file grows by three
@@ -242,7 +242,7 @@ test "read: a base changed after open is refused at the next connection open" {
         defer db.close() catch unreachable;
         const snap = try db.snapshot();
         defer snap.release();
-        const br = try snap.branch();
+        const br = try snap.branch(.{});
         defer br.close() catch unreachable;
         {
             const conn = try br.open(.{}); // unchanged so far
@@ -313,7 +313,7 @@ test "read: a base larger than 1 GiB (lock-byte page) matches the unix VFS" {
     try testing.expect(@as(u64, db.base_pages) * db.page_size > 1 << 30);
     const snap = try db.snapshot();
     defer snap.release();
-    const br = try snap.branch();
+    const br = try snap.branch(.{});
     defer br.close() catch unreachable;
     const unix_conn = try sql.open(path, c.SQLITE_OPEN_READONLY, "unix");
     defer sql.close(unix_conn);

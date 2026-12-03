@@ -20,11 +20,12 @@
 //! Errors: functions return `Error`; `code` maps it to the C return code, and
 //! `lastMessage` gives a description of the latest failure on this thread.
 //!
-//! Step 3: db open with header checks, snapshots, branches with read-write
-//! connections, `Branch.snapshot` (freeze between write transactions),
-//! `Snapshot.flatten`. Diff and the full fork API come in step 4.
+//! Step 4: db open with header checks, snapshots, branches with read-write
+//! connections, `Branch.snapshot` / `fork` (between write transactions only),
+//! per-branch memory limits, `Snapshot.flatten`, and the diff (`diff.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const pagetable = @import("pagetable.zig");
 const Counting = @import("counting_allocator.zig");
@@ -38,6 +39,9 @@ pub const sqlite_c = c;
 pub const vfs_internal = vfs;
 pub const page_table = pagetable;
 
+/// `diff.pages` (ramus_diff) and `diff.tables` (ramus_diff_tables).
+pub const diff = @import("diff.zig");
+
 comptime {
     _ = vfs; // exports ramus_extra_init (SQLITE_EXTRA_INIT)
 }
@@ -50,6 +54,7 @@ pub const Code = enum(c_int) {
     ioerr = 3,
     format = 4,
     misuse = 5,
+    corrupt = 6,
     _,
 
     pub fn describe(code_: Code) [:0]const u8 {
@@ -60,12 +65,13 @@ pub const Code = enum(c_int) {
             .ioerr => "I/O error",
             .format => "unusable base file (WAL format, hot journal, changed on disk or bad header)",
             .misuse => "invalid argument or call sequence",
+            .corrupt => "branch poisoned: a write failed while SQLite was rolling back; only closing it works",
             _ => "unknown ramus return code",
         };
     }
 };
 
-pub const Error = error{ OutOfMemory, Busy, Io, Format, Misuse };
+pub const Error = error{ OutOfMemory, Busy, Io, Format, Misuse, Corrupt };
 
 pub fn code(err: Error) Code {
     return switch (err) {
@@ -74,6 +80,7 @@ pub fn code(err: Error) Code {
         error.Io => .ioerr,
         error.Format => .format,
         error.Misuse => .misuse,
+        error.Corrupt => .corrupt,
     };
 }
 
@@ -110,9 +117,14 @@ pub const DbOptions = struct {
 };
 
 pub const Stats = struct {
+    /// All overlay pages and nodes of this db (shared ones counted once).
     overlay_bytes: usize,
     live_snapshots: usize,
     live_branches: usize,
+    /// Sum of the live branches' owned-bytes estimates (exact per branch
+    /// only through `Branch.stats`).
+    branch_owned_bytes: u64,
+    poisoned_branches: usize,
 };
 
 pub const Db = struct {
@@ -128,6 +140,9 @@ pub const Db = struct {
     id: u64,
     live_snapshots: std.atomic.Value(usize) = .init(0),
     live_branches: std.atomic.Value(usize) = .init(0),
+    /// Sum of the live branches' `owned_estimate`.
+    owned_bytes: std.atomic.Value(u64) = .init(0),
+    poisoned_branches: std.atomic.Value(usize) = .init(0),
 
     /// Opens a base file read-only and checks that it is a usable rollback-mode
     /// SQLite database (see `docs/vfs.md`).
@@ -218,7 +233,7 @@ pub const Db = struct {
 
     /// A new snapshot of the unmodified base.
     pub fn snapshot(db: *Db) Error!*Snapshot {
-        var ov = pagetable.Overlay.init(db.counting.allocator(), db.page_size, db.base_pages) catch |e| switch (e) {
+        var ov = pagetable.Overlay.init(Charging.allocator(&db.counting), db.page_size, db.base_pages) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable, // the header check validated both
         };
@@ -233,6 +248,8 @@ pub const Db = struct {
             .overlay_bytes = db.counting.liveBytes(),
             .live_snapshots = db.live_snapshots.load(.monotonic),
             .live_branches = db.live_branches.load(.monotonic),
+            .branch_owned_bytes = db.owned_bytes.load(.monotonic),
+            .poisoned_branches = db.poisoned_branches.load(.monotonic),
         };
     }
 
@@ -291,11 +308,12 @@ pub const Snapshot = struct {
         _ = db.live_snapshots.fetchSub(1, .release);
     }
 
-    /// A new branch with the snapshot's contents. O(1); thread-safe.
-    pub fn branch(s: *Snapshot) Error!*Branch {
+    /// A new branch with the snapshot's contents. O(1); thread-safe. The
+    /// branch owns nothing yet: its memory limit counts what it adds.
+    pub fn branch(s: *Snapshot, options: BranchOptions) Error!*Branch {
         var ov = s.tree.fork();
         errdefer ov.deinit();
-        return Branch.create(s.db, ov);
+        return Branch.create(s.db, ov, options);
     }
 
     /// A new read-only connection on the snapshot (holds its own reference
@@ -331,6 +349,27 @@ pub const ConnOptions = struct {
     cache_size: ?i64 = null,
 };
 
+pub const BranchOptions = struct {
+    /// Limit in bytes on the overlay memory the branch owns (pages and tree
+    /// nodes no other handle shares); 0 = unlimited. See `Branch.setLimit`.
+    memory_limit: u64 = 0,
+};
+
+pub const BranchStats = struct {
+    /// Overlay bytes only this branch keeps alive, measured exactly (a walk of
+    /// the branch's tree).
+    owned_bytes: u64,
+    memory_limit: u64,
+    /// Writes refused with SQLITE_FULL because of the limit.
+    refusals: u64,
+    poisoned: bool,
+    page_count: u32,
+};
+
+/// Debug builds check that a branch with an open connection is used from the
+/// thread that opened it (single ownership is what the fork guard relies on).
+const owner_checks = builtin.mode == .debug;
+
 pub const Branch = struct {
     db: *Db,
     overlay: pagetable.Overlay,
@@ -345,16 +384,34 @@ pub const Branch = struct {
     /// The open connection (set by `open`, cleared when its file closes).
     /// Read by the owner only.
     conn: ?*c.sqlite3 = null,
+    /// The thread that opened the connection, 0 while none is open (checked
+    /// in Debug builds only).
+    owner: std.atomic.Value(u64) = .init(0),
+
+    // Memory limit (owner only, except where noted).
+    limit: u64 = 0,
+    /// Running estimate of `owned_bytes`: bytes allocated minus bytes freed by
+    /// this branch's own writes and truncations, set to the exact value by
+    /// every re-measurement and to 0 when the branch is frozen (all its pages
+    /// become shared). Exact before any refusal.
+    owned_estimate: u64 = 0,
+    refusals: u64 = 0,
+    /// Open from a failed write (a refusal or an allocation failure) until
+    /// SQLite's rollback ends: writes then ignore the limit (see `vfsWrite`).
+    rollback_window: bool = false,
+    /// A write failed inside the rollback window: the branch's contents can no
+    /// longer be trusted. Read from any thread (stats).
+    poisoned: std.atomic.Value(bool) = .init(false),
 
     /// Takes ownership of `overlay` on success.
-    fn create(db: *Db, overlay: pagetable.Overlay) Error!*Branch {
+    fn create(db: *Db, overlay: pagetable.Overlay, options: BranchOptions) Error!*Branch {
         const gpa = db.backing;
         const b = try gpa.create(Branch);
         errdefer gpa.destroy(b);
         const id = registry.newId();
         const name = try std.fmt.allocPrintSentinel(gpa, "{s}{d}/b{d}", .{ registry.prefix, db.id, id }, 0);
         errdefer gpa.free(name);
-        b.* = .{ .db = db, .overlay = overlay, .id = id, .name = name };
+        b.* = .{ .db = db, .overlay = overlay, .id = id, .name = name, .limit = options.memory_limit };
         try registry.add(id, .{ .branch = b });
         _ = db.live_branches.fetchAdd(1, .monotonic);
         return b;
@@ -362,8 +419,10 @@ pub const Branch = struct {
 
     /// Opens the branch's one read-write connection and applies the pragmas
     /// the VFS relies on (locking_mode=EXCLUSIVE, journal_mode=MEMORY,
-    /// temp_store=MEMORY). `Busy` if a connection is already open.
+    /// temp_store=MEMORY). `Busy` if a connection is already open. The
+    /// calling thread becomes the branch's owner until the connection closes.
     pub fn open(b: *Branch, options: ConnOptions) Error!*c.sqlite3 {
+        try b.checkPoisoned();
         try b.db.checkUnchanged();
         {
             registry.lock();
@@ -390,21 +449,57 @@ pub const Branch = struct {
             try setPragma(db, set, "PRAGMA cache_size", want);
         }
         b.conn = db;
+        b.owner.store(threadId(), .monotonic);
         return db;
     }
 
     /// Freezes the branch's committed state into a new snapshot (one reference,
     /// the caller's). `Busy` while the branch's connection is in a write
     /// transaction: the overlay may then hold uncommitted pages. Allowed with
-    /// read statements open. Owner only.
+    /// read statements open. `Corrupt` if the branch is poisoned. Owner only.
     pub fn snapshot(b: *Branch) Error!*Snapshot {
+        b.checkOwner("snapshot");
+        try b.checkPoisoned();
         if (b.conn) |db| {
             if (c.sqlite3_txn_state(db, "main") == c.SQLITE_TXN_WRITE)
                 return fail(error.Busy, "branch {s} is in a write transaction; snapshot between transactions", .{b.name});
         }
         var tree = b.overlay.freeze();
         errdefer tree.deinit();
-        return Snapshot.create(b.db, tree);
+        const s = try Snapshot.create(b.db, tree);
+        // Everything the branch held is now shared with the snapshot.
+        b.setEstimate(0);
+        return s;
+    }
+
+    /// A new branch with this branch's committed state: `snapshot` +
+    /// `Snapshot.branch` + `release`. The new branch has its own owner and its
+    /// own accounting (it owns nothing yet). Owner only (of `b`).
+    pub fn fork(b: *Branch, options: BranchOptions) Error!*Branch {
+        const s = try b.snapshot();
+        defer s.release();
+        return s.branch(options);
+    }
+
+    /// Sets the memory limit in bytes (0 = unlimited). Takes effect for the
+    /// next write; lowering it below the current usage refuses new pages
+    /// from then on, it frees nothing. Owner only.
+    pub fn setLimit(b: *Branch, bytes: u64) void {
+        b.checkOwner("setLimit");
+        b.limit = bytes;
+    }
+
+    /// Exact accounting (walks the branch's tree, O(pages)). Owner only.
+    pub fn stats(b: *Branch) BranchStats {
+        b.checkOwner("stats");
+        b.remeasure();
+        return .{
+            .owned_bytes = b.owned_estimate,
+            .memory_limit = b.limit,
+            .refusals = b.refusals,
+            .poisoned = b.poisoned.load(.acquire),
+            .page_count = b.overlay.bounds().page_count,
+        };
     }
 
     /// Whether the branch's connection is open (its main file is open).
@@ -414,8 +509,10 @@ pub const Branch = struct {
         return b.file != null;
     }
 
-    /// Frees the branch. `Busy` while its connection is open.
+    /// Frees the branch. `Busy` while its connection is open. Works on a
+    /// poisoned branch.
     pub fn close(b: *Branch) Error!void {
+        b.checkOwner("close");
         {
             registry.lock();
             defer registry.unlock();
@@ -423,15 +520,226 @@ pub const Branch = struct {
             registry.removeLocked(b.id);
         }
         const db = b.db;
+        b.setEstimate(0);
+        if (b.poisoned.load(.monotonic)) _ = db.poisoned_branches.fetchSub(1, .monotonic);
         b.overlay.deinit();
         db.backing.free(b.name);
         db.backing.destroy(b);
         _ = db.live_branches.fetchSub(1, .release);
     }
+
+    // --- the VFS side (called from src/vfs.zig on the connection's thread) ----------
+
+    /// xWrite of one whole page. Memory limit:
+    /// * a page the branch owns is overwritten in place: allocates nothing,
+    ///   never refused (this is what a rollback mostly writes);
+    /// * otherwise, if the estimate says the new page would pass the limit,
+    ///   ownership is re-measured exactly; if still over, a write that would
+    ///   not change the page (same bytes as the current view) succeeds as a
+    ///   no-op, anything else is refused with SQLITE_FULL;
+    /// * a refused or failed write opens the rollback window: SQLite answers
+    ///   a failed write with a rollback of the transaction (directly, or
+    ///   after a failed cache spill as a replay of the in-memory journal at
+    ///   the next access or at close), and a rollback can need new pages
+    ///   (pages truncated or added in the transaction). Until the rollback
+    ///   ends (`endRollbackWindow`) the limit is not applied; a write that
+    ///   still fails poisons the branch. A rollback after a spill also
+    ///   rewrites every journaled page, most of them unchanged: inside the
+    ///   window such a write to a page the branch does not own is a no-op
+    ///   (no copy of identical bytes).
+    pub fn vfsWrite(b: *Branch, pgno: u32, data: []const u8) c_int {
+        b.checkOwner("xWrite");
+        if (b.poisoned.load(.monotonic)) return c.SQLITE_IOERR_WRITE;
+        if (b.rollback_window) {
+            if (!b.overlay.owns(pgno) and b.sameAsView(pgno, data)) return c.SQLITE_OK;
+        } else if (b.limit != 0 and !b.overlay.owns(pgno)) {
+            const cost: u64 = b.db.page_size + page_overhead;
+            if (b.owned_estimate + cost > b.limit) {
+                b.remeasure();
+                if (b.owned_estimate + cost > b.limit) {
+                    if (b.sameAsView(pgno, data)) return c.SQLITE_OK;
+                    b.refusals += 1;
+                    b.rollback_window = true;
+                    return c.SQLITE_FULL;
+                }
+            }
+        }
+        const before = charge;
+        b.overlay.put(pgno, data) catch |e| {
+            b.writeFailed();
+            return switch (e) {
+                error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
+                error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_WRITE,
+            };
+        };
+        b.addEstimate(charge - before);
+        return c.SQLITE_OK;
+    }
+
+    /// xTruncate to `pages` pages (shrinking frees; growing allocates nothing).
+    pub fn vfsTruncate(b: *Branch, pages: u32) c_int {
+        b.checkOwner("xTruncate");
+        if (b.poisoned.load(.monotonic)) return c.SQLITE_IOERR_TRUNCATE;
+        const before = charge;
+        b.overlay.truncate(pages) catch |e| {
+            b.writeFailed();
+            return switch (e) {
+                error.OutOfMemory => c.SQLITE_IOERR_NOMEM,
+                error.InvalidPgno, error.InvalidPageSize => c.SQLITE_IOERR_TRUNCATE,
+            };
+        };
+        b.addEstimate(charge - before);
+        return c.SQLITE_OK;
+    }
+
+    /// SQLite's rollback (or commit) has finished: SQLITE_FCNTL_SYNC (sent
+    /// after every rollback that wrote to the file, whatever `synchronous`
+    /// is), xSync, a successful COMMIT_PHASETWO, or the file's close.
+    pub fn endRollbackWindow(b: *Branch) void {
+        b.rollback_window = false;
+    }
+
+    /// SQLITE_IOERR_* for any further VFS call on a poisoned branch.
+    pub fn isPoisoned(b: *const Branch) bool {
+        return b.poisoned.load(.monotonic);
+    }
+
+    fn writeFailed(b: *Branch) void {
+        if (!b.rollback_window) {
+            b.rollback_window = true;
+            return;
+        }
+        // A write failed while SQLite was rolling back: the rollback is
+        // incomplete and the in-memory journal may be gone.
+        if (!b.poisoned.swap(true, .acq_rel)) {
+            _ = b.db.poisoned_branches.fetchAdd(1, .monotonic);
+            debugLog("branch {s} poisoned: a write failed during a rollback", .{b.name});
+        }
+    }
+
+    fn checkPoisoned(b: *const Branch) Error!void {
+        if (b.poisoned.load(.acquire))
+            return fail(error.Corrupt, "branch {s} is poisoned: a write failed while SQLite was rolling back, so its contents " ++
+                "cannot be trusted; only ramus_branch_close works", .{b.name});
+    }
+
+    /// True if writing `data` as page `pgno` would not change what the branch
+    /// shows (only on the refusal path: a base page costs a pread).
+    fn sameAsView(b: *const Branch, pgno: u32, data: []const u8) bool {
+        return switch (b.overlay.get(pgno)) {
+            .page => |p| std.mem.eql(u8, p, data),
+            .zero => std.mem.allEqual(u8, data, 0),
+            .eof => false, // growing the file is a change
+            .base => blk: {
+                var buf: [pagetable.max_page_size]u8 = undefined;
+                const cur = buf[0..data.len];
+                b.db.readBase(cur, @as(u64, pgno - 1) * b.db.page_size) catch break :blk false;
+                break :blk std.mem.eql(u8, cur, data);
+            },
+        };
+    }
+
+    fn remeasure(b: *Branch) void {
+        const st = b.overlay.stats();
+        b.setEstimate(st.node_bytes_owned + st.page_bytes_owned);
+    }
+
+    fn setEstimate(b: *Branch, bytes: u64) void {
+        if (bytes >= b.owned_estimate)
+            _ = b.db.owned_bytes.fetchAdd(bytes - b.owned_estimate, .monotonic)
+        else
+            _ = b.db.owned_bytes.fetchSub(b.owned_estimate - bytes, .monotonic);
+        b.owned_estimate = bytes;
+    }
+
+    fn addEstimate(b: *Branch, delta: isize) void {
+        const now: i128 = @as(i128, b.owned_estimate) + delta;
+        b.setEstimate(if (now < 0) 0 else @intCast(now));
+    }
+
+    pub fn checkOwner(b: *const Branch, comptime what: []const u8) void {
+        if (!owner_checks) return;
+        const owner = b.owner.load(.monotonic);
+        const me = threadId();
+        if (owner == 0 or owner == me) return;
+        if (builtin.is_test) if (test_owner_violations) |n| {
+            _ = n.fetchAdd(1, .monotonic);
+            return;
+        };
+        std.debug.panic("ramus: {s} on branch {s} from thread {d}, but its connection was opened by thread {d}; " ++
+                "a branch with an open connection has one owner thread (close the connection to hand the branch over)", .{ what, b.name, me, owner });
+    }
+
+    /// Called when the connection's main file closes.
+    pub fn connectionClosed(b: *Branch) void {
+        b.rollback_window = false;
+        b.owner.store(0, .monotonic);
+    }
 };
+
+/// Tests only: count owner-thread violations here instead of panicking.
+pub var test_owner_violations: if (builtin.is_test) ?*std.atomic.Value(u32) else void = if (builtin.is_test) null else {};
+
+/// Allocator overhead of a new page besides its buffer (the `Page` header).
+const page_overhead = 16;
+
+fn threadId() u64 {
+    return @intCast(std.Thread.getCurrentId());
+}
+
+fn debugLog(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.mode == .debug) std.debug.print("ramus: " ++ fmt ++ "\n", args);
+}
+
+// --- overlay allocator ---------------------------------------------------------------
+
+/// Bytes allocated minus bytes freed through `Db.charging` on this thread.
+/// A branch reads it before and after one of its own operations to learn what
+/// that operation allocated (`Branch.owned_estimate`); frees caused elsewhere
+/// (another thread releasing a snapshot) never touch the branch's estimate.
+threadlocal var charge: isize = 0;
+
+/// Every overlay allocates through this: the db's `Counting` plus `charge`.
+const Charging = struct {
+    fn allocator(counting: *Counting) Allocator {
+        return .{ .ptr = counting, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn inner(ctx: *anyopaque) Allocator {
+        const counting: *Counting = @ptrCast(@alignCast(ctx));
+        return counting.allocator();
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const p = inner(ctx).rawAlloc(len, alignment, ret_addr) orelse return null;
+        charge += @intCast(len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        if (!inner(ctx).rawResize(memory, alignment, new_len, ret_addr)) return false;
+        charge += @as(isize, @intCast(new_len)) - @as(isize, @intCast(memory.len));
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const p = inner(ctx).rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        charge += @as(isize, @intCast(new_len)) - @as(isize, @intCast(memory.len));
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        inner(ctx).rawFree(memory, alignment, ret_addr);
+        charge -= @intCast(memory.len);
+    }
+};
+
+/// Tests only: makes the write loop of the next flatten fail at this offset.
+pub var test_flatten_fail_at: if (builtin.is_test) ?u64 else void = if (builtin.is_test) null else {};
 
 fn flattenView(db: *Db, ov: *const pagetable.Overlay, path: []const u8) Error!void {
     const gpa = db.backing;
+    try db.checkUnchanged();
     const path_z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(path_z);
     var existing: os.Stat = undefined;
@@ -455,6 +763,10 @@ fn flattenView(db: *Db, ov: *const pagetable.Overlay, path: []const u8) Error!vo
         var off: u64 = 0;
         while (off < total) {
             const n: usize = @intCast(@min(chunk_len, total - off));
+            if (builtin.is_test) if (test_flatten_fail_at) |at| if (at < off + n) {
+                test_flatten_fail_at = null;
+                return fail(error.Io, "flatten of {s}: injected write failure at offset {d}", .{ path, at });
+            };
             const rc = vfs.readView(db, ov, chunk[0..n], off);
             if (rc != c.SQLITE_OK) return fail(error.Io, "reading pages at offset {d} for {s} failed ({d})", .{ off, path, rc });
             const w = os.ramus_os_pwrite_all(fd, chunk.ptr, n, @intCast(off));
@@ -501,5 +813,6 @@ fn setPragma(db: *c.sqlite3, set: [:0]const u8, query: [:0]const u8, want: []con
 test "Code values match ramus.h" {
     try std.testing.expectEqual(@as(c_int, 0), @backingInt(Code.ok));
     try std.testing.expectEqual(@as(c_int, 5), @backingInt(Code.misuse));
+    try std.testing.expectEqual(@as(c_int, 6), @backingInt(Code.corrupt));
     try std.testing.expectEqualStrings("unknown ramus return code", Code.describe(@fromBackingInt(@intCast(99))));
 }

@@ -51,3 +51,19 @@ Files: `read-micro-cache{10,-2000}-Darwin-arm64.{json,txt}`: 2026-12-03, Apple
 A18 Pro, macOS 26, 8 GiB, APFS, Zig 0.17.1 ReleaseFast, SQLite 3.54.1.
 `cache10` = 10-page cache (nearly every page access is an xRead), `cache-2000`
 = SQLite's default (2 MB).
+
+## Diff cost (`vfs/diff-*`, VFS step 4)
+
+`bench/diff_bench.zig` (ReleaseFast): on each database a branch deletes 0.1%
+of the rows of the largest rowid table (`rowid % 1000 = 0`); between the base
+snapshot and the branch's snapshot it times `ramus_diff` (`diff.pages`),
+`ramus_diff_tables` (`diff.tables`, dbstat on both snapshots) and one
+`SELECT count(*) FROM dbstat` on one snapshot (the floor of a dbstat-based
+mapping). Warm OS cache, one warm-up run, median of 5. The databases are
+opened read-only.
+
+    zig build install
+    ./zig-out/bin/diff_bench --runs 5 --out bench/results/vfs bench/data/*.sqlite > bench/results/vfs/diff-<os>-<arch>.txt
+
+Files:
+- `vfs/diff-Darwin-arm64.{json,txt}`: 2026-12-03, Apple A18 Pro, macOS 26, Zig 0.17.1, SQLite 3.54.1.

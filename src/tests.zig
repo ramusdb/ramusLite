@@ -16,4 +16,7 @@ test {
     _ = @import("vfs_tests/sqlgen.zig");
     _ = @import("vfs_tests/minimize.zig");
     _ = @import("vfs_tests/differential_test.zig");
+    _ = @import("vfs_tests/limit_test.zig");
+    _ = @import("vfs_tests/fork_test.zig");
+    _ = @import("vfs_tests/diff_test.zig");
 }

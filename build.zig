@@ -33,8 +33,11 @@ pub fn build(b: *std.Build) void {
     // Differential SQL test (src/vfs_tests/differential_test.zig): random SQL on a
     // branch and on a unix copy, compared statement by statement and byte by byte.
     const sql_seed = b.option(u64, "sql-seed", "SQL differential test: run only this seed (a failure prints it)");
-    const sql_seeds = b.option(u64, "sql-seeds", "SQL differential test: number of seeds, starting at 0 (default: test 15, test-long 60)");
-    const sql_ops = b.option(usize, "sql-ops", "SQL differential test: statements per seed (default: test 400, test-long 2000)");
+    const sql_seeds = b.option(u64, "sql-seeds", "SQL differential test: number of seeds, starting at 0 (default: test 15, test-long 60, test-soak 150)");
+    const sql_ops = b.option(usize, "sql-ops", "SQL differential test: statements per seed (default: test 400, test-long 2000, test-soak 3000)");
+
+    const test_filter = b.option([]const u8, "test-filter", "test / test-long / test-soak: run only tests whose name contains this text");
+    const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
 
     const fast = addTests(b, .{
         .target = target,
@@ -44,6 +47,7 @@ pub fn build(b: *std.Build) void {
         .seeds = seeds orelse 4,
         .ops = ops orelse 300,
         .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 15, .ops = sql_ops orelse 400 },
+        .filters = filters,
     });
     const test_step = b.step("test", "Run the fast test suite");
     test_step.dependOn(&fast.step);
@@ -78,8 +82,22 @@ pub fn build(b: *std.Build) void {
         .seeds = seeds orelse 40,
         .ops = ops orelse 2500,
         .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 60, .ops = sql_ops orelse 2000 },
+        .filters = filters,
     });
     b.step("test-long", "Run the full seeded model runs and full-size tests (minutes in Debug)").dependOn(&long.step);
+
+    // Overnight runs: test-long with the SQL differential test at 150 x 3000.
+    const soak = addTests(b, .{
+        .target = target,
+        .optimize = optimize,
+        .long = true,
+        .seed = seed,
+        .seeds = seeds orelse 40,
+        .ops = ops orelse 2500,
+        .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 150, .ops = sql_ops orelse 3000 },
+        .filters = filters,
+    });
+    b.step("test-soak", "test-long with the SQL differential test at 150 seeds x 3000 statements (overnight)").dependOn(&soak.step);
 
     // The multithreaded tests under ThreadSanitizer (LIMITATIONS.md L2).
     const tsan = addTests(b, .{
@@ -142,6 +160,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(read_bench_exe);
+    // Cost of ramus_diff / ramus_diff_tables (VFS step 4), e.g.
+    // zig-out/bin/diff_bench --out bench/results/vfs bench/data/*.sqlite
+    const diff_bench_exe = b.addExecutable(.{
+        .name = "diff_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/diff_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "ramus", .module = ramus_bench_mod }},
+        }),
+    });
+    b.installArtifact(diff_bench_exe);
     const bench_step = b.step("bench", "Run the page table benchmark (ReleaseFast, c_allocator then smp_allocator)");
     var previous: ?*std.Build.Step = null;
     for ([_][]const u8{ "c", "smp" }) |alloc_name| {

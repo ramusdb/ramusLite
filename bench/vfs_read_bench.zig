@@ -169,9 +169,9 @@ fn benchDb(io: Io, arena: Allocator, out: *Io.Writer, path: [:0]const u8, cfg: C
     const size: u64 = @as(u64, db.base_pages) * db.page_size;
     const snap = try db.snapshot();
     defer snap.release();
-    const empty = try snap.branch();
+    const empty = try snap.branch(.{});
     defer empty.close() catch unreachable;
-    const loaded = try snap.branch();
+    const loaded = try snap.branch(.{});
     defer loaded.close() catch unreachable;
     {
         // Every page of the base into the overlay: reads then never touch the file.

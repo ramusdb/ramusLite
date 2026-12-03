@@ -12,9 +12,13 @@
  * Link with libramus.a, which contains SQLite itself (see sqlite3.h installed
  * next to this header). Do not link another SQLite into the same program.
  *
- * Status (step 1): only ramus_errstr() is implemented. The other functions are
- * declared to fix the API's shape; their names and fields may still be refined
- * (step 4), their semantics will not.
+ * Status (step 2): implemented are ramus_errstr, ramus_errmsg, ramus_db_open,
+ * ramus_db_close, ramus_db_snapshot, ramus_db_stats, ramus_snapshot_branch,
+ * ramus_snapshot_release, ramus_snapshot_open, ramus_snapshot_name,
+ * ramus_branch_open and ramus_branch_close; branch connections are read-only
+ * in practice until writes land (step 3). The other functions are declared to
+ * fix the API's shape; names and fields may still be refined (step 4), their
+ * semantics will not.
  *
  * Threads, in the notes below:
  *   any thread  - may be called concurrently from any thread;
@@ -155,6 +159,11 @@ int ramus_flatten(ramus_snapshot *s, const char *path);
 
 /* A static, English description of a return code. Threads: any thread. */
 const char *ramus_errstr(int rc);
+
+/* A description of the latest failure of a ramus_* call on the calling thread
+ * (for example how to convert a WAL-format base), or "" if none was recorded.
+ * Valid until the next ramus_* call on this thread. Threads: any thread. */
+const char *ramus_errmsg(void);
 
 #ifdef __cplusplus
 }

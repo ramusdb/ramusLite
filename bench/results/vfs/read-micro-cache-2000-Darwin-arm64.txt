@@ -1,0 +1,54 @@
+vfs_read_bench: Zig 0.17.1 fast, SQLite 3.54.1 (2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76)
+compile options: ATOMIC_INTRINSICS=1 COMPILER=clang-22.1.8 DEFAULT_AUTOVACUUM DEFAULT_CACHE_SIZE=-2000 DEFAULT_FILE_FORMAT=4 DEFAULT_JOURNAL_SIZE_LIMIT=-1 DEFAULT_MEMSTATUS=0 DEFAULT_MMAP_SIZE=0 DEFAULT_PAGE_SIZE=4096 DEFAULT_PCACHE_INITSZ=20 DEFAULT_RECURSIVE_TRIGGERS DEFAULT_SECTOR_SIZE=4096 DEFAULT_SYNCHRONOUS=2 DEFAULT_WAL_AUTOCHECKPOINT=1000 DEFAULT_WAL_SYNCHRONOUS=2 DEFAULT_WORKER_THREADS=0 DIRECT_OVERFLOW_READ DQS=0 ENABLE_DBSTAT_VTAB EXTRA_INIT=ramus_extra_init MALLOC_SOFT_LIMIT=1024 MAX_ATTACHED=10 MAX_COLUMN=2000 MAX_COMPOUND_SELECT=500 MAX_DEFAULT_PAGE_SIZE=8192 MAX_EXPR_DEPTH=1000 MAX_FUNCTION_ARG=1000 MAX_LENGTH=1000000000 MAX_LIKE_PATTERN_LENGTH=50000 MAX_MMAP_SIZE=0x7fff0000 MAX_PAGE_COUNT=0xfffffffe MAX_PAGE_SIZE=65536 MAX_SCHEMA=10000000 MAX_SQL_LENGTH=1000000000 MAX_TRIGGER_DEPTH=1000 MAX_VARIABLE_NUMBER=32766 MAX_VDBE_OP=250000000 MAX_WORKER_THREADS=8 MUTEX_PTHREADS OMIT_SHARED_CACHE SYSTEM_MALLOC TEMP_STORE=1 THREADSAFE=2
+Darwin 25.6.0 arm64, Apple A18 Pro, VM page 16384 B
+runs 11 (median), lookups 2000, cache_size -2000 pages, warm OS cache
+
+superhero.sqlite: 58 pages x 4096 B (0.2 MB), table "hero_power" (5825 rows, rowid 1..5825), overlay of the loaded branch 0.2 MB
+  lookup  unix_excl         2000 ops  median      0.365 ms  (min 0.361, max 0.373)      182.3 ns/op  x1.000 vs unix_excl
+  lookup  unix_mmap         2000 ops  median      0.412 ms  (min 0.403, max 0.426)      206.1 ns/op  x1.130 vs unix_excl
+  lookup  unix_normal       2000 ops  median      6.277 ms  (min 5.603, max 11.535)     3138.6 ns/op  x17.216 vs unix_excl
+  lookup  ramus_empty       2000 ops  median      0.499 ms  (min 0.389, max 0.679)      249.4 ns/op  x1.368 vs unix_excl
+  lookup  ramus_loaded      2000 ops  median      0.385 ms  (min 0.382, max 0.411)      192.3 ns/op  x1.055 vs unix_excl
+  scan    unix_excl         5825 ops  median      0.159 ms  (min 0.158, max 0.173)       27.4 ns/op  x1.000 vs unix_excl
+  scan    unix_mmap         5825 ops  median      0.163 ms  (min 0.149, max 0.176)       28.0 ns/op  x1.023 vs unix_excl
+  scan    unix_normal       5825 ops  median      0.153 ms  (min 0.153, max 0.156)       26.3 ns/op  x0.962 vs unix_excl
+  scan    ramus_empty       5825 ops  median      0.158 ms  (min 0.151, max 0.366)       27.1 ns/op  x0.990 vs unix_excl
+  scan    ramus_loaded      5825 ops  median      0.183 ms  (min 0.182, max 0.242)       31.4 ns/op  x1.146 vs unix_excl
+
+formula_1.sqlite: 5459 pages x 4096 B (22.4 MB), table "lapTimes" (420369 rows, rowid 1..420369), overlay of the loaded branch 22.5 MB
+  lookup  unix_excl         2000 ops  median      1.611 ms  (min 1.358, max 2.150)      805.4 ns/op  x1.000 vs unix_excl
+  lookup  unix_mmap         2000 ops  median      0.698 ms  (min 0.687, max 0.727)      349.0 ns/op  x0.433 vs unix_excl
+  lookup  unix_normal       2000 ops  median      7.477 ms  (min 7.027, max 8.505)     3738.3 ns/op  x4.641 vs unix_excl
+  lookup  ramus_empty       2000 ops  median      1.688 ms  (min 1.371, max 2.092)      843.9 ns/op  x1.048 vs unix_excl  1700 xRead/run, 45.3 ns/xRead over unix_excl
+  lookup  ramus_loaded      2000 ops  median      1.115 ms  (min 1.032, max 1.280)      557.3 ns/op  x0.692 vs unix_excl  1700 xRead/run, -291.9 ns/xRead over unix_excl
+  scan    unix_excl       420369 ops  median     27.480 ms  (min 23.819, max 30.831)       65.4 ns/op  x1.000 vs unix_excl
+  scan    unix_mmap       420369 ops  median     22.316 ms  (min 21.138, max 23.956)       53.1 ns/op  x0.812 vs unix_excl
+  scan    unix_normal     420369 ops  median     24.849 ms  (min 23.148, max 84.967)       59.1 ns/op  x0.904 vs unix_excl
+  scan    ramus_empty     420369 ops  median     25.142 ms  (min 22.148, max 26.249)       59.8 ns/op  x0.915 vs unix_excl  2970 xRead/run, -787.3 ns/xRead over unix_excl
+  scan    ramus_loaded    420369 ops  median     22.912 ms  (min 20.906, max 25.585)       54.5 ns/op  x0.834 vs unix_excl  2970 xRead/run, -1538.0 ns/xRead over unix_excl
+
+codebase_community.sqlite: 117534 pages x 4096 B (481.4 MB), table "postHistory" (303155 rows, rowid 1..386848), overlay of the loaded branch 484.3 MB
+  lookup  unix_excl         2000 ops  median      1.882 ms  (min 1.764, max 2.481)      940.9 ns/op  x1.000 vs unix_excl
+  lookup  unix_mmap         2000 ops  median      0.881 ms  (min 0.834, max 1.066)      440.4 ns/op  x0.468 vs unix_excl
+  lookup  unix_normal       2000 ops  median      8.056 ms  (min 7.696, max 8.827)     4028.2 ns/op  x4.281 vs unix_excl
+  lookup  ramus_empty       2000 ops  median      2.054 ms  (min 1.797, max 2.271)     1027.1 ns/op  x1.092 vs unix_excl  2171 xRead/run, 79.5 ns/xRead over unix_excl
+  lookup  ramus_loaded      2000 ops  median      1.198 ms  (min 1.044, max 1.746)      598.8 ns/op  x0.636 vs unix_excl  2171 xRead/run, -315.2 ns/xRead over unix_excl
+  scan    unix_excl       303155 ops  median     75.413 ms  (min 73.677, max 77.938)      248.8 ns/op  x1.000 vs unix_excl
+  scan    unix_mmap       303155 ops  median     39.514 ms  (min 37.507, max 40.619)      130.3 ns/op  x0.524 vs unix_excl
+  scan    unix_normal     303155 ops  median     75.987 ms  (min 74.460, max 77.703)      250.7 ns/op  x1.008 vs unix_excl
+  scan    ramus_empty     303155 ops  median     77.031 ms  (min 74.337, max 78.728)      254.1 ns/op  x1.021 vs unix_excl  70343 xRead/run, 23.0 ns/xRead over unix_excl
+  scan    ramus_loaded    303155 ops  median     46.067 ms  (min 44.089, max 48.430)      152.0 ns/op  x0.611 vs unix_excl  70343 xRead/run, -417.2 ns/xRead over unix_excl
+
+european_football_2.sqlite: 583745 pages x 1024 B (597.8 MB), table "Player_Attributes" (183978 rows, rowid 1..183978), overlay of the loaded branch 612.0 MB
+  lookup  unix_excl         2000 ops  median      2.455 ms  (min 1.933, max 3.279)     1227.5 ns/op  x1.000 vs unix_excl
+  lookup  unix_mmap         2000 ops  median      1.367 ms  (min 1.272, max 1.644)      683.7 ns/op  x0.557 vs unix_excl
+  lookup  unix_normal       2000 ops  median      8.658 ms  (min 7.595, max 9.409)     4328.8 ns/op  x3.526 vs unix_excl
+  lookup  ramus_empty       2000 ops  median      2.085 ms  (min 1.800, max 2.615)     1042.6 ns/op  x0.849 vs unix_excl  1856 xRead/run, -199.3 ns/xRead over unix_excl
+  lookup  ramus_loaded      2000 ops  median      1.452 ms  (min 1.228, max 2.342)      725.9 ns/op  x0.591 vs unix_excl  1856 xRead/run, -540.5 ns/xRead over unix_excl
+  scan    unix_excl       183978 ops  median     59.967 ms  (min 58.683, max 63.933)      325.9 ns/op  x1.000 vs unix_excl
+  scan    unix_mmap       183978 ops  median     51.301 ms  (min 49.466, max 53.213)      278.8 ns/op  x0.855 vs unix_excl
+  scan    unix_normal     183978 ops  median     60.295 ms  (min 57.221, max 62.241)      327.7 ns/op  x1.005 vs unix_excl
+  scan    ramus_empty     183978 ops  median     60.670 ms  (min 58.419, max 100.670)      329.8 ns/op  x1.012 vs unix_excl  23218 xRead/run, 30.3 ns/xRead over unix_excl
+  scan    ramus_loaded    183978 ops  median     51.122 ms  (min 49.750, max 78.980)      277.9 ns/op  x0.853 vs unix_excl  23218 xRead/run, -380.9 ns/xRead over unix_excl
+
+wrote bench/results/vfs/read-micro-cache-2000-Darwin-arm64.json

@@ -112,6 +112,28 @@ pub fn build(b: *std.Build) void {
         },
     });
     const bench_exe = b.addExecutable(.{ .name = "pagetable_bench", .root_module = bench_mod });
+
+    // VFS read microbenchmark (VFS step 2): ReleaseFast, our SQLite without
+    // SQLITE_DEBUG. Installed by `zig build install`; run it on database files,
+    // e.g. zig-out/bin/vfs_read_bench --out bench/results/vfs bench/data/*.sqlite
+    const ramus_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/ramus.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    addSqlite(b, ramus_bench_mod, false);
+    const read_bench_exe = b.addExecutable(.{
+        .name = "vfs_read_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/vfs_read_bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "ramus", .module = ramus_bench_mod }},
+        }),
+    });
+    b.installArtifact(read_bench_exe);
     const bench_step = b.step("bench", "Run the page table benchmark (ReleaseFast, c_allocator then smp_allocator)");
     var previous: ?*std.Build.Step = null;
     for ([_][]const u8{ "c", "smp" }) |alloc_name| {
@@ -146,8 +168,11 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     options.addOption(u64, "seeds", cfg.seeds);
     options.addOption(usize, "ops", cfg.ops);
     // Debug test builds compile SQLite with SQLITE_DEBUG: its internal asserts
-    // then check how SQLite uses our VFS. Never in the library or the benchmark.
-    const sqlite_debug = cfg.optimize == .debug;
+    // then check how SQLite uses our VFS. Never in the library or the benchmark,
+    // and not under TSan: SQLITE_DEBUG's testcase() macro increments a global
+    // counter (sqlite3CoverageCounter) without synchronization on purpose,
+    // which TSan reports; the TSan step checks SQLite's production code paths.
+    const sqlite_debug = cfg.optimize == .debug and !cfg.sanitize_thread;
     options.addOption(bool, "sqlite_debug", sqlite_debug);
     const module = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
@@ -192,10 +217,11 @@ fn sqliteDir(b: *std.Build) std.Build.LazyPath {
     return b.dependency("sqlite", .{}).path("");
 }
 
-/// Adds our SQLite build and its Zig bindings (import "sqlite_c") to `module`,
-/// in the module's optimization mode and sanitizer settings. The module must
-/// link libc.
+/// Adds the project's C code to `module`, in the module's optimization mode and
+/// sanitizer settings: our SQLite build with its Zig bindings (import
+/// "sqlite_c") and src/os.c (base file OS calls). The module must link libc.
 fn addSqlite(b: *std.Build, module: *std.Build.Module, sqlite_debug: bool) void {
+    module.addCSourceFile(.{ .file = b.path("src/os.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
     const dir = sqliteDir(b);
     module.addCSourceFile(.{
         .file = dir.path(b, "sqlite3.c"),

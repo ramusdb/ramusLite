@@ -23,6 +23,9 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (keep 64-way; remedy is flattening) |
 | L17 | Benchmark measurement caveats (timer, RSS, sample counts) | accepted |
 | L18 | No BIRD database near 1 GB; end-to-end benchmark tops out at 598 MB | accepted |
+| L19 | The base must not be written by anyone; changes are detected only at connection open | by design |
+| L20 | Base files: non-empty rollback-mode databases only; side files checked only at open | by design |
+| L21 | `test-tsan` compiles SQLite without `SQLITE_DEBUG` | accepted |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -204,6 +207,42 @@ matters: the BIRD train set, or a generated multi-GB database with generated
 queries. `card_games` (261.8 MB) is in WAL format (header bytes 18-19 = 2); a
 copy of it serves as the real-world fixture for the "reject a WAL base" test.
 
+## L19. The base must not be written by anyone
+`ramus_db_open` opens the base `O_RDONLY` and ramus never writes it. Every
+branch and snapshot reads unmodified pages straight from it, so a write by
+anyone else (another process, stock sqlite3, an editor) silently changes what
+every branch reads. Detection: the db records device, inode, size, mtime and
+ctime at open and compares them (`fstat` of its descriptor) at every new
+connection open, including ATTACH; a change gives `RAMUS_FORMAT` (C API) /
+`error.Format` and the connection is not opened. Not detected: a write while
+connections stay open (their reads then return the new bytes, so caches and
+pages can disagree: corruption). Replacing the file by rename is harmless (the
+db keeps reading the old inode through its descriptor) and also not detected.
+Rule for users: treat a base as immutable for the whole life of its
+`ramus_db`; to change it, flatten a branch into a new file.
+
+## L20. Base file requirements
+* A base must be a non-empty SQLite database in rollback mode: header string,
+  file format bytes 18-19 = 1/1, page size 512-65536, size a multiple of the
+  page size. A WAL-format file (18-19 = 2) is refused with a message saying
+  how to convert a copy (`PRAGMA journal_mode=DELETE`). Creating a database
+  from an empty file is not supported.
+* A `-wal` or `-journal` file next to the base is refused (it could be a hot
+  journal that stock SQLite would roll back and ramus would ignore). Checked
+  only at `ramus_db_open`; a side file created later is not looked at (ramus
+  never reads side files).
+* The base's page size is fixed for every branch (L4); a `PRAGMA page_size` +
+  `VACUUM` in a branch will be refused (step 3).
+
+## L21. `test-tsan` compiles SQLite without `SQLITE_DEBUG`
+Debug test builds define `SQLITE_DEBUG` so SQLite's internal asserts check how
+it uses our VFS. Under ThreadSanitizer this is turned off: with `SQLITE_DEBUG`
+SQLite's `testcase()` macro increments the global `sqlite3CoverageCounter`
+without synchronization (deliberately: it only defeats optimization), which
+TSan reports as a data race (seen in VFS step 2). `test-tsan` therefore checks
+SQLite's production code paths plus our code; `test` and `test-long` keep
+`SQLITE_DEBUG`.
+
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
 * 2026-12-02, step 3 (threads and allocation tests): L2 changed (TSan works
@@ -217,3 +256,6 @@ copy of it serves as the real-world fixture for the "reject a WAL base" test.
   rerun needed before quoting the per-write rows. Step 5: no new entries.
 * 2026-12-03, VFS step 1 (SQLite 3.54.1 build, "ramus" VFS registration, C API
   skeleton, test 1): L18 (no BIRD database near 1 GB) added.
+* 2026-12-03, VFS step 2 (read path, snapshots, tests 2 and 7, read
+  microbenchmark): L19 (base never written; detection at connection open),
+  L20 (base file requirements) and L21 (no `SQLITE_DEBUG` under TSan) added.

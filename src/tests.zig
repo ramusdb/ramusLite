@@ -8,5 +8,9 @@ test {
     _ = @import("pagetable_test.zig");
     _ = @import("ramus.zig");
     _ = @import("c_api.zig");
+    _ = @import("registry.zig");
+    _ = @import("vfs.zig");
     _ = @import("vfs_tests/smoke.zig");
+    _ = @import("vfs_tests/read_test.zig");
+    _ = @import("vfs_tests/snapshot_test.zig");
 }

@@ -114,6 +114,7 @@ const Pair = struct {
         }
         try testing.expectEqual(@as(c_int, 1), got.autocommit);
         if (c.sqlite3_get_autocommit(p.oconn) == 0) try sql.exec(p.oconn, "ROLLBACK");
+        try dt.mirrorFailedStatement(p.oconn, text);
         try p.resetChanges();
     }
 
@@ -204,17 +205,17 @@ fn limitSeed(gpa: Allocator, seed: u64, ops: usize) !Totals {
         if (i % 20 == 0) {
             const owned = br.stats().owned_bytes;
             const limit: u64 = if (rnd.uintLessThan(u8, 4) == 0) 0 else owned + rnd.uintAtMost(u64, 40) * pageCost(cfg.page_size);
-            br.setLimit(limit);
+            try br.setLimit(limit);
             refused_in_period = false;
             checked_in_period = false;
         }
         const limit = br.limit;
         const rollback_to = std.mem.startsWith(u8, text, "ROLLBACK TO");
-        if (rollback_to) br.setLimit(1);
+        if (rollback_to) try br.setLimit(1);
         const before = br.refusals;
         var got = try dt.execute(gpa, p.bconn.?, text);
         defer got.deinit(gpa);
-        br.setLimit(limit);
+        try br.setLimit(limit);
 
         if (br.refusals != before) {
             t.refusals += 1;
@@ -241,6 +242,7 @@ fn limitSeed(gpa: Allocator, seed: u64, ops: usize) !Totals {
             if (std.mem.eql(u8, text, "ROLLBACK")) t.rollback += 1;
             if (std.mem.eql(u8, text, "COMMIT")) t.commit += 1;
             if (c.sqlite3_get_autocommit(p.oconn) == 0) try sql.exec(p.oconn, "ROLLBACK");
+            try dt.mirrorFailedStatement(p.oconn, text);
             try p.resetChanges();
             if (try expectWindowClosedAfterRead(br, p.bconn.?)) t.closed_at_once += 1 else t.closed_after_read += 1;
             if (!checked_in_period or test_options.sql_seed != null) {
@@ -275,7 +277,7 @@ fn limitSeed(gpa: Allocator, seed: u64, ops: usize) !Totals {
             }
         }
     }
-    br.setLimit(0);
+    try br.setLimit(0);
     if (c.sqlite3_get_autocommit(p.oconn) == 0 or c.sqlite3_get_autocommit(p.bconn.?) == 0) try p.both("ROLLBACK");
     try p.expectSameState();
     try testing.expectEqual(@as(usize, 0), p.env.db.stats().poisoned_branches);
@@ -317,7 +319,7 @@ test "limit: refused mid-transaction with spills; the branch equals its oracle a
         var p = try Pair.init(gpa, small, .{}, sync);
         defer p.deinit();
         try p.both("UPDATE t1 SET a = a + 1 WHERE id % 7 = 0");
-        p.br.setLimit(p.br.stats().owned_bytes + 8 * pageCost(4096));
+        try p.br.setLimit(p.br.stats().owned_bytes + 8 * pageCost(4096));
         try p.both("BEGIN");
         try p.both("UPDATE t1 SET a = a + 1 WHERE id = 5");
         try p.refused(big_insert);
@@ -325,7 +327,7 @@ test "limit: refused mid-transaction with spills; the branch equals its oracle a
         _ = try expectWindowClosedAfterRead(p.br, p.bconn.?);
         try p.expectSameState();
         // still usable
-        p.br.setLimit(0);
+        try p.br.setLimit(0);
         try p.both(big_insert);
         try p.both("DELETE FROM t1 WHERE id % 3 = 0");
         try p.expectSameState();
@@ -345,7 +347,7 @@ test "limit: refused in autocommit mode; raising the limit lets the statement th
     try testing.expect(st.refusals >= 1);
     try testing.expect(!st.poisoned);
 
-    p.br.setLimit(st.owned_bytes + 2000 * pageCost(4096));
+    try p.br.setLimit(st.owned_bytes + 2000 * pageCost(4096));
     try p.both(big_insert);
     try p.expectSameState();
     const after = p.br.stats();
@@ -413,13 +415,13 @@ test "limit: sqlite3_close with a transaction open, with and without a refusal; 
     // at close); closing right away must leave the committed state.
     try p.both("BEGIN");
     try p.both("DELETE FROM t1 WHERE id % 2 = 0");
-    p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
+    try p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
     try p.refused(big_insert);
     sql.close(p.bconn.?);
     p.bconn = null;
     try testing.expect(!p.br.rollback_window);
     try testing.expect(!p.br.isPoisoned());
-    p.br.setLimit(0);
+    try p.br.setLimit(0);
     try p.reopen();
     try p.expectSameState();
 }
@@ -428,7 +430,7 @@ test "limit: sqlite3_close_v2 with a statement open defers the close; the branch
     const gpa = testing.allocator;
     var p = try Pair.init(gpa, small, .{}, null);
     defer p.deinit();
-    p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
+    try p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
     const reader = try @import("fixtures.zig").prepare(p.bconn.?, "SELECT id FROM t1");
     try testing.expectEqual(@as(c_int, c.SQLITE_ROW), c.sqlite3_step(reader));
     try p.refused(big_insert);
@@ -444,7 +446,7 @@ test "limit: sqlite3_close_v2 with a statement open defers the close; the branch
     _ = c.sqlite3_finalize(reader);
     try testing.expect(!p.br.isOpen());
     try testing.expect(!p.br.rollback_window);
-    p.br.setLimit(0);
+    try p.br.setLimit(0);
     try p.reopen();
     try p.expectSameState();
 }
@@ -454,7 +456,7 @@ test "limit: sqlite3_db_cacheflush refused at the limit rolls the transaction ba
     var p = try Pair.init(gpa, .{ .page_size = 4096, .auto_vacuum = .none, .cache_size = -2000 }, .{}, null);
     defer p.deinit();
     try p.both("UPDATE t1 SET a = 1 WHERE id % 9 = 0");
-    p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
+    try p.br.setLimit(p.br.stats().owned_bytes + 4 * pageCost(4096));
     try p.both("BEGIN");
     try p.both(big_insert); // fits in the 2000 KiB cache: nothing written yet
     const before = p.br.refusals;
@@ -506,7 +508,7 @@ test "owner thread: a call from another thread while the connection is open is r
     const worker = try std.Thread.spawn(.{}, struct {
         fn run(br: *ramus.Branch) void {
             _ = br.stats();
-            br.setLimit(0);
+            br.setLimit(0) catch unreachable;
         }
     }.run, .{p.br});
     worker.join();

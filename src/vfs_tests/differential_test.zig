@@ -231,6 +231,22 @@ pub fn prefixed(gpa: Allocator, query: []const u8, msg: []u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "state check \"{s}\": {s}", .{ query, msg });
 }
 
+/// After a statement failed on a branch (a limit refusal or an injected
+/// allocation failure) and the oracle skipped it: gives the oracle the
+/// connection state the failed statement left behind. Only
+/// `PRAGMA auto_vacuum=X` has such state: SQLite records the pending mode
+/// (`db->nextAutovac`, applied by the next VACUUM) when the statement is
+/// prepared, and a rollback does not undo it (LIMITATIONS L29). The oracle
+/// runs it in a transaction that it rolls back. The oracle must be in
+/// autocommit mode.
+pub fn mirrorFailedStatement(oracle: *c.sqlite3, text: [:0]const u8) !void {
+    if (!std.ascii.startsWithIgnoreCase(text, "PRAGMA auto_vacuum")) return;
+    try sql.exec(oracle, "BEGIN");
+    var o = try execute(std.heap.c_allocator, oracle, text);
+    o.deinit(std.heap.c_allocator);
+    try sql.exec(oracle, "ROLLBACK");
+}
+
 pub fn setPragmas(db: *c.sqlite3, cache_size: i64) !void {
     try sql.exec(db, "PRAGMA locking_mode=EXCLUSIVE");
     try sql.exec(db, "PRAGMA journal_mode=MEMORY");

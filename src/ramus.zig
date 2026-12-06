@@ -20,9 +20,16 @@
 //! Errors: functions return `Error`; `code` maps it to the C return code, and
 //! `lastMessage` gives a description of the latest failure on this thread.
 //!
-//! Step 4: db open with header checks, snapshots, branches with read-write
+//! Processes: a db belongs to the process that opened it (`Db.pid`). After
+//! `fork()`, every call on a handle inherited by the child fails with
+//! `Misuse` before touching anything (no reference counts, no frees, no
+//! locks), and the VFS fails the inherited connections' file calls; the
+//! child may open the base again. See `registry.zig` for the fork handlers.
+//!
+//! Step 5: db open with header checks, snapshots, branches with read-write
 //! connections, `Branch.snapshot` / `fork` (between write transactions only),
-//! per-branch memory limits, `Snapshot.flatten`, and the diff (`diff.zig`).
+//! per-branch memory limits, `Snapshot.flatten`, the diff (`diff.zig`), and
+//! the process checks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -138,6 +145,9 @@ pub const Db = struct {
     /// The base file at open time; checked again at every connection open.
     identity: os.Stat,
     id: u64,
+    /// The process that opened the db; handles are refused in any other
+    /// (a `fork()` child).
+    pid: c_int,
     live_snapshots: std.atomic.Value(usize) = .init(0),
     live_branches: std.atomic.Value(usize) = .init(0),
     /// Sum of the live branches' `owned_estimate`.
@@ -147,6 +157,7 @@ pub const Db = struct {
     /// Opens a base file read-only and checks that it is a usable rollback-mode
     /// SQLite database (see `docs/vfs.md`).
     pub fn open(path: []const u8, options: DbOptions) Error!*Db {
+        registry.init();
         const gpa = options.allocator;
         const path_z = try gpa.dupeSentinel(u8, path, 0);
         errdefer gpa.free(path_z);
@@ -184,6 +195,7 @@ pub const Db = struct {
             .base_pages = geometry.pages,
             .identity = st,
             .id = registry.newId(),
+            .pid = std.c.getpid(),
         };
         return db;
     }
@@ -210,7 +222,11 @@ pub const Db = struct {
     }
 
     /// Refuses (`Busy`) while any snapshot or branch of this db is alive.
+    /// May race with the release of the last handles on other threads (the
+    /// result is then `Busy` or success), not with calls that create
+    /// handles.
     pub fn close(db: *Db) Error!void {
+        try db.checkProcess();
         const snapshots = db.live_snapshots.load(.acquire);
         const branches = db.live_branches.load(.acquire);
         if (snapshots + branches != 0)
@@ -220,6 +236,16 @@ pub const Db = struct {
         const gpa = db.backing;
         gpa.free(db.path);
         gpa.destroy(db);
+    }
+
+    /// `Misuse` in any process but the one that opened the db (a `fork()`
+    /// child that inherited the handle). Touches nothing else.
+    pub fn checkProcess(db: *const Db) Error!void {
+        const now = registry.currentPid();
+        if (db.pid != now)
+            return fail(error.Misuse, "this handle was inherited across fork(): its ramus_db belongs to process {d}, " ++
+                "this is process {d}; ramus handles and their connections cannot be used in a forked child " ++
+                "(open the base again in the child with ramus_db_open)", .{ db.pid, now });
     }
 
     /// `Format` if the base file changed since `open` (size, times, inode).
@@ -233,6 +259,7 @@ pub const Db = struct {
 
     /// A new snapshot of the unmodified base.
     pub fn snapshot(db: *Db) Error!*Snapshot {
+        try db.checkProcess();
         var ov = pagetable.Overlay.init(Charging.allocator(&db.counting), db.page_size, db.base_pages) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable, // the header check validated both
@@ -268,7 +295,7 @@ pub const Snapshot = struct {
     tree: pagetable.Snapshot,
     refs: std.atomic.Value(u32) = .init(1),
     id: u64,
-    /// `/ramus/<db>/s<id>`
+    /// `/ramus/<nonce>/<db>/s<id>`
     name: [:0]u8,
 
     /// Takes ownership of `tree` on success.
@@ -277,7 +304,7 @@ pub const Snapshot = struct {
         const s = try gpa.create(Snapshot);
         errdefer gpa.destroy(s);
         const id = registry.newId();
-        const name = try std.fmt.allocPrintSentinel(gpa, "{s}{d}/s{d}", .{ registry.prefix, db.id, id }, 0);
+        const name = try registry.makeName(gpa, db.id, .snapshot, id);
         errdefer gpa.free(name);
         s.* = .{ .db = db, .tree = tree, .id = id, .name = name };
         try registry.add(id, .{ .snapshot = s });
@@ -292,7 +319,10 @@ pub const Snapshot = struct {
     }
 
     /// Drops a reference; the last one unregisters and frees the snapshot.
+    /// In a `fork()` child that inherited the snapshot it does nothing (the
+    /// reason is left in `lastMessage`).
     pub fn release(s: *Snapshot) void {
+        s.db.checkProcess() catch return;
         registry.lock();
         const last = s.refs.fetchSub(1, .acq_rel) == 1;
         if (last) registry.removeLocked(s.id);
@@ -311,6 +341,7 @@ pub const Snapshot = struct {
     /// A new branch with the snapshot's contents. O(1); thread-safe. The
     /// branch owns nothing yet: its memory limit counts what it adds.
     pub fn branch(s: *Snapshot, options: BranchOptions) Error!*Branch {
+        try s.db.checkProcess();
         var ov = s.tree.fork();
         errdefer ov.deinit();
         return Branch.create(s.db, ov, options);
@@ -319,6 +350,7 @@ pub const Snapshot = struct {
     /// A new read-only connection on the snapshot (holds its own reference
     /// while open). Thread-safe.
     pub fn open(s: *Snapshot) Error!*c.sqlite3 {
+        try s.db.checkProcess();
         try s.db.checkUnchanged();
         return openConnection(s.name, c.SQLITE_OPEN_READONLY);
     }
@@ -329,13 +361,15 @@ pub const Snapshot = struct {
     /// with stock SQLite and can be the base of a new `Db`. Refuses to
     /// overwrite the base itself. Thread-safe.
     pub fn flatten(s: *Snapshot, path: []const u8) Error!void {
+        try s.db.checkProcess();
         return flattenView(s.db, s.tree.overlay(), path);
     }
 
-    /// `file:/ramus/<db>/s<id>?vfs=ramus&mode=ro`, for ATTACH by a connection
-    /// opened with SQLITE_OPEN_URI, written into `buf`; `Misuse` if `buf` is
-    /// too small.
+    /// `file:/ramus/<nonce>/<db>/s<id>?vfs=ramus&mode=ro`, for ATTACH by a
+    /// connection opened with SQLITE_OPEN_URI, written into `buf`; `Misuse` if
+    /// `buf` is too small. The name is valid only in this process.
     pub fn uri(s: *const Snapshot, buf: []u8) Error![:0]u8 {
+        try s.db.checkProcess();
         return std.fmt.bufPrintSentinel(buf, "file:{s}?vfs={s}&mode=ro", .{ s.name, vfs.name }, 0) catch
             return fail(error.Misuse, "buffer of {d} bytes is too small for the snapshot name", .{buf.len});
     }
@@ -374,7 +408,7 @@ pub const Branch = struct {
     db: *Db,
     overlay: pagetable.Overlay,
     id: u64,
-    /// `/ramus/<db>/b<id>`
+    /// `/ramus/<nonce>/<db>/b<id>`
     name: [:0]u8,
     /// The VFS file of the open connection. Guarded by the registry lock.
     file: ?*vfs.File = null,
@@ -409,7 +443,7 @@ pub const Branch = struct {
         const b = try gpa.create(Branch);
         errdefer gpa.destroy(b);
         const id = registry.newId();
-        const name = try std.fmt.allocPrintSentinel(gpa, "{s}{d}/b{d}", .{ registry.prefix, db.id, id }, 0);
+        const name = try registry.makeName(gpa, db.id, .branch, id);
         errdefer gpa.free(name);
         b.* = .{ .db = db, .overlay = overlay, .id = id, .name = name, .limit = options.memory_limit };
         try registry.add(id, .{ .branch = b });
@@ -422,6 +456,7 @@ pub const Branch = struct {
     /// temp_store=MEMORY). `Busy` if a connection is already open. The
     /// calling thread becomes the branch's owner until the connection closes.
     pub fn open(b: *Branch, options: ConnOptions) Error!*c.sqlite3 {
+        try b.db.checkProcess();
         try b.checkPoisoned();
         try b.db.checkUnchanged();
         {
@@ -458,7 +493,16 @@ pub const Branch = struct {
     /// transaction: the overlay may then hold uncommitted pages. Allowed with
     /// read statements open. `Corrupt` if the branch is poisoned. Owner only.
     pub fn snapshot(b: *Branch) Error!*Snapshot {
-        b.checkOwner("snapshot");
+        const s = try b.freeze("snapshot");
+        // Everything the branch held is now shared with the snapshot.
+        b.setEstimate(0);
+        return s;
+    }
+
+    /// `snapshot` without the accounting update: on failure nothing changed.
+    fn freeze(b: *Branch, comptime what: []const u8) Error!*Snapshot {
+        try b.db.checkProcess();
+        b.checkOwner(what);
         try b.checkPoisoned();
         if (b.conn) |db| {
             if (c.sqlite3_txn_state(db, "main") == c.SQLITE_TXN_WRITE)
@@ -466,30 +510,37 @@ pub const Branch = struct {
         }
         var tree = b.overlay.freeze();
         errdefer tree.deinit();
-        const s = try Snapshot.create(b.db, tree);
-        // Everything the branch held is now shared with the snapshot.
-        b.setEstimate(0);
-        return s;
+        return Snapshot.create(b.db, tree);
     }
 
     /// A new branch with this branch's committed state: `snapshot` +
     /// `Snapshot.branch` + `release`. The new branch has its own owner and its
-    /// own accounting (it owns nothing yet). Owner only (of `b`).
+    /// own accounting (it owns nothing yet). If it fails, nothing changed,
+    /// `b`'s accounting included. Owner only (of `b`).
     pub fn fork(b: *Branch, options: BranchOptions) Error!*Branch {
-        const s = try b.snapshot();
+        const s = try b.freeze("fork");
         defer s.release();
-        return s.branch(options);
+        const child = try s.branch(options);
+        // Everything `b` held is now shared with the child.
+        b.setEstimate(0);
+        return child;
     }
 
     /// Sets the memory limit in bytes (0 = unlimited). Takes effect for the
     /// next write; lowering it below the current usage refuses new pages
-    /// from then on, it frees nothing. Owner only.
-    pub fn setLimit(b: *Branch, bytes: u64) void {
+    /// from then on, it frees nothing. `Corrupt` (and nothing changes) on a
+    /// poisoned branch. Owner only.
+    pub fn setLimit(b: *Branch, bytes: u64) Error!void {
+        try b.db.checkProcess();
         b.checkOwner("setLimit");
+        try b.checkPoisoned();
         b.limit = bytes;
     }
 
-    /// Exact accounting (walks the branch's tree, O(pages)). Owner only.
+    /// Exact accounting (walks the branch's tree, O(pages)). Also on a
+    /// poisoned branch (`poisoned` is set; the C API then returns
+    /// RAMUS_CORRUPT with the numbers filled in). Owner only; the caller has
+    /// checked the process (`Db.checkProcess`).
     pub fn stats(b: *Branch) BranchStats {
         b.checkOwner("stats");
         b.remeasure();
@@ -512,6 +563,7 @@ pub const Branch = struct {
     /// Frees the branch. `Busy` while its connection is open. Works on a
     /// poisoned branch.
     pub fn close(b: *Branch) Error!void {
+        try b.db.checkProcess();
         b.checkOwner("close");
         {
             registry.lock();
@@ -560,6 +612,7 @@ pub const Branch = struct {
                     if (b.sameAsView(pgno, data)) return c.SQLITE_OK;
                     b.refusals += 1;
                     b.rollback_window = true;
+                    if (builtin.is_test) if (test_on_refusal) |hook| hook.call(hook.ctx, b);
                     return c.SQLITE_FULL;
                 }
             }
@@ -677,6 +730,12 @@ pub const Branch = struct {
     }
 };
 
+/// Tests only: called when a write is refused by the memory limit, before
+/// SQLITE_FULL goes back to SQLite (the OOM tests arm a failing allocator
+/// there, to fail allocations during the rollback that follows).
+pub const RefusalHook = struct { ctx: *anyopaque, call: *const fn (*anyopaque, *Branch) void };
+pub var test_on_refusal: if (builtin.is_test) ?RefusalHook else void = if (builtin.is_test) null else {};
+
 /// Tests only: count owner-thread violations here instead of panicking.
 pub var test_owner_violations: if (builtin.is_test) ?*std.atomic.Value(u32) else void = if (builtin.is_test) null else {};
 
@@ -783,28 +842,40 @@ fn flattenView(db: *Db, ov: *const pagetable.Overlay, path: []const u8) Error!vo
     if (d < 0) return fail(error.Io, "fsync of the directory of {s}: errno {d}", .{ path, -d });
 }
 
+fn sqliteFailure(db: *c.sqlite3, rc: c_int, what: [:0]const u8) Error {
+    const err: Error = if (rc & 0xff == c.SQLITE_NOMEM or rc == c.SQLITE_IOERR_NOMEM) error.OutOfMemory else error.Io;
+    return fail(err, "{s}: {s}", .{ what, c.sqlite3_errmsg(db) });
+}
+
 fn openConnection(name: [:0]const u8, flags: c_int) Error!*c.sqlite3 {
     var db: ?*c.sqlite3 = null;
     const rc = c.sqlite3_open_v2(name, &db, flags, vfs.name);
     if (rc != c.SQLITE_OK) {
         const msg: [*:0]const u8 = if (db) |d| c.sqlite3_errmsg(d) else c.sqlite3_errstr(rc);
-        const err = fail(if (rc == c.SQLITE_NOMEM) error.OutOfMemory else error.Io, "cannot open a connection on {s}: {s}", .{ name, msg });
+        const err = fail(if (rc & 0xff == c.SQLITE_NOMEM or rc == c.SQLITE_IOERR_NOMEM) error.OutOfMemory else error.Io, "cannot open a connection on {s}: {s}", .{ name, msg });
         _ = c.sqlite3_close(db);
         return err;
     }
     return db.?;
 }
 
-/// Runs `set`, then checks that `query` returns `want`.
+/// Runs `set`, then checks that `query` returns `want`. SQLite running out of
+/// memory gives `OutOfMemory`, any other failure `Io`.
 fn setPragma(db: *c.sqlite3, set: [:0]const u8, query: [:0]const u8, want: []const u8) Error!void {
-    if (c.sqlite3_exec(db, set, null, null, null) != c.SQLITE_OK)
-        return fail(error.Io, "{s}: {s}", .{ set, c.sqlite3_errmsg(db) });
+    var rc = c.sqlite3_exec(db, set, null, null, null);
+    if (rc != c.SQLITE_OK) return sqliteFailure(db, rc, set);
     var stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db, query, -1, &stmt, null) != c.SQLITE_OK)
-        return fail(error.Io, "{s}: {s}", .{ query, c.sqlite3_errmsg(db) });
+    rc = c.sqlite3_prepare_v2(db, query, -1, &stmt, null);
+    if (rc != c.SQLITE_OK) return sqliteFailure(db, rc, query);
     defer _ = c.sqlite3_finalize(stmt);
-    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return fail(error.Io, "{s}: no result", .{query});
+    rc = c.sqlite3_step(stmt);
+    if (rc != c.SQLITE_ROW) {
+        if (rc == c.SQLITE_DONE) return fail(error.Io, "{s}: no result", .{query});
+        return sqliteFailure(db, rc, query);
+    }
     const got_ptr = c.sqlite3_column_text(stmt, 0);
+    if (got_ptr == null and c.sqlite3_errcode(db) == c.SQLITE_NOMEM)
+        return fail(error.OutOfMemory, "{s}: out of memory", .{query});
     const got: []const u8 = if (got_ptr == null) "" else std.mem.span(got_ptr);
     if (!std.ascii.eqlIgnoreCase(got, want))
         return fail(error.Io, "{s} gave {s}, expected {s}", .{ query, got, want });

@@ -1,5 +1,6 @@
 /*
- * The few OS calls the base file needs, in portable POSIX C. Zig 0.17's std
+ * The few OS calls the base file needs (and getentropy for the registry
+ * nonce), in portable POSIX C. Zig 0.17's std
  * exposes them only through std.Io (no device id in File.Stat) or per-OS
  * (std.c.fstat is not available on Linux), so they live here and are bound in
  * src/os.zig. Errors are returned as -errno.
@@ -12,6 +13,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h> /* getentropy */
+#endif
 
 typedef struct ramus_os_stat {
   uint64_t dev;
@@ -143,4 +147,13 @@ int ramus_os_stat_path(const char *path, ramus_os_stat *out) {
   if (stat(path, &st) != 0) return -errno;
   fill(&st, out);
   return 0;
+}
+
+/* --- process --------------------------------------------------------------- */
+
+/* Fills buf with n random bytes from the OS (getentropy, at most 256 bytes
+ * per call). 0 or -errno. */
+int ramus_os_random(void *buf, size_t n) {
+  if (n > 256) return -EINVAL;
+  return getentropy(buf, n) == 0 ? 0 : -errno;
 }

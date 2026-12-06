@@ -19,4 +19,8 @@ test {
     _ = @import("vfs_tests/limit_test.zig");
     _ = @import("vfs_tests/fork_test.zig");
     _ = @import("vfs_tests/diff_test.zig");
+    _ = @import("vfs_tests/fault.zig");
+    _ = @import("vfs_tests/oom_test.zig");
+    _ = @import("vfs_tests/process_test.zig");
+    _ = @import("vfs_tests/thread_test.zig");
 }

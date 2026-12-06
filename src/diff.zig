@@ -41,6 +41,8 @@ pub const Bounds = struct {
 /// Calls `onPage(context, pgno)` in ascending order for every page whose bytes
 /// differ between `a` and `b` (see the module documentation). Thread-safe.
 pub fn pages(a: *Snapshot, b: *Snapshot, context: anytype, comptime onPage: fn (@TypeOf(context), u32) void) Error!Bounds {
+    try a.db.checkProcess();
+    try b.db.checkProcess();
     const gpa = a.db.backing;
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(gpa);
@@ -59,6 +61,8 @@ pub fn tables(
     context: anytype,
     comptime onObject: fn (@TypeOf(context), name: [:0]const u8, kind: [:0]const u8, pages: u32) void,
 ) Error!void {
+    try a.db.checkProcess();
+    try b.db.checkProcess();
     var arena_state: std.heap.ArenaAllocator = .init(a.db.backing);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

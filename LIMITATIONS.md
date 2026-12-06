@@ -23,18 +23,23 @@ deleted: a resolved entry is closed with a pointer to the fix. Ids are `L<n>`.
 | L16 | 64-way path copies are costly for sparse writes into a loaded tree | open (keep 64-way; remedy is flattening) |
 | L17 | Benchmark measurement caveats (timer, RSS, sample counts) | accepted |
 | L18 | No BIRD database near 1 GB; end-to-end benchmark tops out at 598 MB | accepted |
-| L19 | The base must not be written by anyone; changes are detected only at connection open | by design |
+| L19 | The base must not be written by anyone; changes are detected only at connection open | by design (`chmod 444` recommended; multi-process tested in VFS step 5) |
 | L20 | Base files: non-empty rollback-mode databases only; side files checked only at open | by design |
 | L21 | `test-tsan` compiles SQLite without `SQLITE_DEBUG` | accepted |
 | L22 | Scope of the differential SQL test (test 3) | open |
 | L23 | `ramus_flatten` writes the whole file; a crash leaves a temporary file | accepted (error paths remove it, tested in VFS step 4) |
 | L24 | The memory limit bounds one branch, not the process; it can be passed by one rollback | by design (db-wide cap: idea) |
-| L25 | A write failing during SQLite's rollback poisons the branch | open (OOM coverage in VFS step 5) |
+| L25 | A write failing during SQLite's rollback poisons the branch | accepted (OOM-tested in VFS step 5; reachable only after a memory-limit refusal) |
 | L26 | WAL-format bases are rejected even without a `-wal` file | idea (not implemented) |
 | L27 | `ramus_diff_tables` reads every page of both snapshots (dbstat) | accepted (cost measured) |
 | L28 | The owner-thread check is Debug-only | accepted |
 | L29 | SQLite's own behavior after SQLITE_FULL from the VFS | accepted (documented in ramus.h) |
 | L30 | Byte comparison with an oracle file holds only up to freelist leftovers after a rolled-back spill | accepted (fork test compares freelist-aware) |
+| L31 | Handles inherited across `fork()` are refused in the child; detection relies on `pthread_atfork` | by design |
+| L32 | Snapshot names are valid only in the process that made them | by design |
+| L33 | Branches and snapshots cannot move between processes | by design (`ramus_flatten` is the way out) |
+| L34 | SQLite reports a VFS out-of-memory error as SQLITE_NOMEM | accepted (SQLite behavior) |
+| L35 | `ramus_db_close` may race only with the release of the last handles | by design |
 
 ## L1. Fuzzing on macOS
 Expected to be Linux-only. Verified on 2026-12-02 with Zig 0.17.1 on macOS 26 /
@@ -66,6 +71,11 @@ another); `.monotonic` instead of `.acquire` in the uniqueness check (in-place
 write racing with another thread's path-copy read).
 Remaining: the final TSan run belongs on Linux x86_64 (with L3), where TSan
 also checks `free`; and TSan only sees interleavings that the test produces.
+VFS step 5 (2026-12-06): `test-tsan` also runs the VFS thread tests (test 8:
+8 writer branches, snapshot churn, ATTACH/DETACH, stats readers, the
+close-versus-last-release race, per-thread `ramus_errmsg`) with SQLite
+compiled under the sanitizer (no `SQLITE_DEBUG`, L21); no report and no
+suppression was needed (~4 min).
 
 ## L3. Benchmark platform
 Benchmark numbers (step 4) were taken on macOS 26 / Apple A18 Pro (arm64, 6
@@ -246,7 +256,14 @@ connections stay open (their reads then return the new bytes, so caches and
 pages can disagree: corruption). Replacing the file by rename is harmless (the
 db keeps reading the old inode through its descriptor) and also not detected.
 Rule for users: treat a base as immutable for the whole life of its
-`ramus_db`; to change it, flatten a branch into a new file.
+`ramus_db`; make it read-only (`chmod 444`); to change it, flatten a branch
+into a new file, or replace the base by rename.
+Several processes may share one base, each with its own `ramus_db`. Tested in
+VFS step 5 (`process_test.zig`): 4 helper processes started with
+`posix_spawn` run forks and random writes on one base, twice (writable and
+`chmod 444`); content hash, size, inode, device and mtime of the base are
+unchanged and no side file appears (ctime is compared only in the writable
+round, since `chmod` itself changes it). See also L31-L33.
 
 ## L20. Base file requirements
 * A base must be a non-empty SQLite database in rollback mode: header string,
@@ -346,8 +363,28 @@ fail with SQLITE_IOERR_*, `ramus_branch_snapshot` / `_fork` / `_open` return
 RAMUS_CORRUPT, stats report it, only closing works. SQLITE_IOERR was chosen
 over SQLITE_CORRUPT because the pager answers VFS I/O errors by entering its
 error state, and SQLITE_CORRUPT is not a VFS method result in SQLite's
-contract. Coverage of the OOM-during-replay path comes with the step-5 OOM
-tests (failing allocator); step 4 has no test that reaches it.
+contract.
+OOM coverage (VFS step 5, `oom_test.zig`, failing allocator on the db and on
+SQLite's malloc):
+* An ordinary ROLLBACK whose replay runs out of memory does not poison in
+  practice: SQLite replays its in-memory journal (`pagerUnlockAndRollback`)
+  into pages the branch already owns, and pages it never changed are a
+  no-op in the window, so the replay needs no new page. Targeted test: both
+  allocation points recover (fail once and sticky); `test-long`: 2164
+  armed ROLLBACKs, 9 hit an allocation, all recovered, none poisoned.
+* Poisoning needs a rollback that allocates, which happens in the window
+  after a memory-limit refusal (a spill that freed owned pages before the
+  refusal). `test-long`: 1596 armed rollbacks after refusals, 1 poisoned
+  (seed 15, statement 163, 512-byte pages); that case is pinned in `test`.
+  The poison contract is checked there: every `ramus_*` call except close
+  returns RAMUS_CORRUPT, SQL fails, close works with no leak, the parent
+  snapshot and a sibling branch still equal their oracles.
+* Write-path allocation failures without a rollback in progress never
+  poison: every allocation point of four write scenarios (spills in a
+  transaction, commit-time writes, auto_vacuum truncation, incremental
+  vacuum with growth: 180, 346, 623 and 1442 points) fails the statement
+  with SQLITE_NOMEM; after ROLLBACK the branch equals its oracle (all points
+  in `test-long`, 24 spread points each in `test`).
 
 ## L26. WAL-format bases are rejected even without a `-wal` file
 A base whose header says WAL (bytes 18-19 = 2) is refused with RAMUS_FORMAT
@@ -398,6 +435,13 @@ Facts from SQLite 3.54.1 that the memory limit relies on or exposes:
   writes `sqlite_stat1` rows in the in-memory schema's hash order: rowids in
   `sqlite_stat1` can then differ from a connection that took another path.
   The tests compare `sqlite_stat1` as a set.
+* `PRAGMA auto_vacuum=X` on a database with tables stores X in the
+  connection (`db->nextAutovac`) when it is prepared; a rollback of that
+  statement (here: refused with SQLITE_FULL) does not reset it, and a later
+  VACUUM applies it. Found by the step-5 OOM test (seed 8); not a VFS bug.
+  The tests mirror it on the oracle (`mirrorFailedStatement` in
+  `differential_test.zig`: run the failed pragma inside a rolled-back
+  transaction).
 
 ## L30. Byte comparison with an oracle file holds only up to freelist leftovers after a rolled-back spill
 Found by `test-long` in VFS step 4 (fork tree seed 3: page size 16384, no
@@ -425,6 +469,59 @@ oracle file in 5 freelist pages.
   pages and seed 14 with 7; the other 445 byte-identical). Unit-tested. The single-branch differential
   test (test 3) keeps its strict byte compare: it has never hit this (60 x
   2000 in `test-long`).
+
+## L31. Handles inherited across `fork()` are refused in the child
+A `ramus_db` records the pid of the process that opened it. After `fork()`
+the child must not use inherited handles: every `ramus_*` call on them
+returns RAMUS_MISUSE with an errmsg naming `fork()` and touches no shared
+state (`ramus_snapshot_release` and `ramus_branch_close` do nothing, reference
+counts and the registry stay as the parent left them), and the VFS methods of
+inherited connections fail with SQLITE_IOERR_* (close does nothing, so
+closing them in the child is safe). A statement on an inherited connection
+can still return pages SQLite had cached before the fork. The child may open
+the base again with `ramus_db_open`. Tested (`process_test.zig`, 24 checks in
+the child, which reports the first failure in its exit status; the parent's
+state is checked afterwards).
+How: `pthread_atfork` locks the registry mutex around `fork()` (so the child
+never inherits it locked) and gives the child a new pid and name nonce
+(L32); each check compares `db.pid` with that cached pid, one load. Not
+covered: a raw `clone()` / `vfork()` that skips the atfork handlers. Cost:
+interleaved A/B on `vfs_read_bench` (formula_1, cache 10, 6 x 21 runs): 10.36
+vs 10.36 ms for 20,000 lookups, 21.78 vs 21.84 ms per scan, within noise, so
+the guard is on.
+
+## L32. Snapshot names are valid only in the process that made them
+Names are `/ramus/<nonce>/<db>/<b|s><id>`, where the nonce is 64 random bits
+per process (`getentropy`; the fork child gets a new one). The VFS opens only
+names registered in this process with this nonce; anything else (another
+process's name, a released snapshot, a closed branch, a forged id, the old
+nonce-free format) gives SQLITE_CANTOPEN and creates no file (tested: the
+path, its parent and the cwd are unchanged). Without the nonce a name passed
+to another process could alias that process's own snapshot with the same ids.
+
+## L33. Branches and snapshots cannot move between processes
+All state lives in the memory of the process that opened the `ramus_db`.
+There is no way to hand a branch or snapshot to another process except
+`ramus_flatten`, which writes a regular `.db` file that the other process can
+open (also as a base). Several processes may each open the same base (L19).
+
+## L34. SQLite reports a VFS out-of-memory error as SQLITE_NOMEM
+The VFS returns SQLITE_IOERR_NOMEM when it cannot allocate a page; SQLite
+3.54.1 converts it, and in every injected failure of the step-5 OOM test
+(all write-path allocation points, see L25) the statement returned
+SQLITE_NOMEM, never SQLITE_IOERR_NOMEM. Callers should treat both alike. An
+out-of-memory error in `ramus_branch_open` / `ramus_snapshot_open` (SQLite's
+own malloc: 102 and 23 allocation points) returns RAMUS_NOMEM with nothing
+changed; so do failures in `ramus_db_open`, `_db_snapshot`, `_snapshot_branch`,
+`_branch_snapshot`, `_branch_fork` and the registry (every point tested).
+
+## L35. `ramus_db_close` may race only with the release of the last handles
+`ramus_db_close` returns RAMUS_OK or RAMUS_BUSY when it overlaps
+`ramus_snapshot_release`, `ramus_branch_close` or `sqlite3_close` of a
+snapshot connection on another thread (tested, 3000 rounds in `test-long`,
+and under TSan); after OK the db is gone. It must not overlap calls that
+create handles from the db (`ramus_db_snapshot`, `_snapshot_branch`, opens):
+those would use a freed db, and ramus does not detect it.
 
 ## Log
 * 2026-12-02, step 2 (page table module and tests 1-4): L1-L12 added.
@@ -454,3 +551,10 @@ oracle file in 5 freelist pages.
   (freelist leftovers in byte comparisons, found by `test-long`) added;
   L9 (handled by `ramus_diff`), L13 (owner check for branches), L22 (forks
   now covered) and L23 (error paths tested) changed.
+* 2026-12-06, VFS step 5 (tests 8 and 10, multi-process): L31 (fork child
+  refusal), L32 (process-local names), L33 (no branch transfer between
+  processes), L34 (SQLITE_NOMEM for VFS out-of-memory) and L35 (close racing
+  with the last release) added; L2 (VFS thread tests under TSan, no
+  suppression), L19 (`chmod 444`, rename, multi-process test), L25 (OOM
+  coverage; poison only after a refusal; status accepted) and L29
+  (`nextAutovac` survives a refused pragma) changed.

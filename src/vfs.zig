@@ -6,9 +6,11 @@
 //! every baseline.
 //!
 //! `xOpen` serves main-database names from the registry (`registry.zig`):
-//! `/ramus/<db>/b<id>` (a branch, read-write, only from `Branch.open`) and
-//! `/ramus/<db>/s<id>` (a snapshot, read-only, any number of connections and
-//! ATTACHes). Any other name (temp databases, temp and sub-journals, VACUUM's
+//! `/ramus/<nonce>/<db>/b<id>` (a branch, read-write, only from `Branch.open`)
+//! and `/ramus/<nonce>/<db>/s<id>` (a snapshot, read-only, any number of
+//! connections and ATTACHes). A name in the `/ramus/` space that is not
+//! registered in this process (closed, or from another process) gets
+//! SQLITE_CANTOPEN and never reaches the disk. Any other name (temp databases, temp and sub-journals, VACUUM's
 //! temp database, ATTACH or VACUUM INTO of a regular path) goes to the default
 //! VFS. A journal or WAL for one of our names is refused: with
 //! journal_mode=MEMORY SQLite never opens one.
@@ -31,6 +33,13 @@
 //! would allow WAL without shared memory), locking_mode=NORMAL and a page_size
 //! different from the current one (a following VACUUM would change it, L4)
 //! are refused with SQLITE_ERROR and a message. Queries without a value pass.
+//!
+//! `fork()`: a connection inherited by a child process is unusable. Every file
+//! call of a ramus file first compares its db's pid with the registry's
+//! current pid (one atomic load): in the child, reads, writes, truncation,
+//! sync, size and file controls fail with an SQLITE_IOERR code (the reason
+//! goes to `ramus_errmsg`), and xClose does nothing, so the child never
+//! changes a reference count or frees a page.
 
 const std = @import("std");
 const c = @import("sqlite.zig").c;
@@ -143,11 +152,11 @@ const branch_methods: c.sqlite3_io_methods = .{
 const snapshot_methods: c.sqlite3_io_methods = .{
     .iVersion = 1,
     .xClose = snapshotClose,
-    .xRead = xRead,
+    .xRead = snapshotRead,
     .xWrite = snapshotWrite,
     .xTruncate = snapshotTruncate,
     .xSync = xSync,
-    .xFileSize = xFileSize,
+    .xFileSize = snapshotFileSize,
     .xLock = xLock,
     .xUnlock = xUnlock,
     .xCheckReservedLock = xCheckReservedLock,
@@ -315,17 +324,35 @@ fn xCurrentTimeInt64(_: [*c]c.sqlite3_vfs, out: [*c]c.sqlite3_int64) callconv(.c
 
 // --- file methods --------------------------------------------------------------------
 
+/// A connection inherited by a `fork()` child: its db belongs to the parent
+/// (see the module documentation). The reason goes to `ramus_errmsg`.
+inline fn inherited(f: *const File) bool {
+    const db = f.db();
+    if (db.pid == registry.currentPid()) return false;
+    db.checkProcess() catch {};
+    return true;
+}
+
 fn branchClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
-    closeOurs(File.of(file));
+    const f = File.of(file);
+    if (inherited(f)) return c.SQLITE_OK; // the parent's handles stay as they are
+    closeOurs(f);
     return c.SQLITE_OK;
 }
 
 fn snapshotClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
-    closeOurs(File.of(file));
+    const f = File.of(file);
+    if (inherited(f)) return c.SQLITE_OK;
+    closeOurs(f);
     return c.SQLITE_OK;
 }
 
-fn xRead(file: [*c]c.sqlite3_file, buf: ?*anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+fn snapshotRead(file: [*c]c.sqlite3_file, buf: ?*anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_READ;
+    return readFile(file, buf, amt, offset);
+}
+
+fn readFile(file: [*c]c.sqlite3_file, buf: ?*anyopaque, amt: c_int, offset: c.sqlite3_int64) c_int {
     const f = File.of(file);
     f.reads += 1;
     const out = @as([*]u8, @ptrCast(buf.?))[0..@intCast(amt)];
@@ -362,6 +389,7 @@ pub fn readView(db: *const ramus.Db, ov: *const pagetable.Overlay, out: []u8, of
 }
 
 fn branchWrite(file: [*c]c.sqlite3_file, buf: ?*const anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_WRITE;
     const br = File.of(file).target.branch;
     const ps = br.db.page_size;
     if (amt != ps or @mod(offset, ps) != 0 or offset < 0) {
@@ -375,6 +403,7 @@ fn branchWrite(file: [*c]c.sqlite3_file, buf: ?*const anyopaque, amt: c_int, off
 }
 
 fn branchTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_TRUNCATE;
     const br = File.of(file).target.branch;
     const ps = br.db.page_size;
     if (size < 0 or @mod(size, ps) != 0) {
@@ -392,13 +421,15 @@ fn branchTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) 
 /// trusted needs. SQLITE_CORRUPT is not a VFS method result in SQLite's
 /// contract and would be reported as a damaged page.
 fn branchRead(file: [*c]c.sqlite3_file, buf: ?*anyopaque, amt: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_READ;
     const br = File.of(file).target.branch;
     br.checkOwner("xRead");
     if (br.isPoisoned()) return c.SQLITE_IOERR_READ;
-    return xRead(file, buf, amt, offset);
+    return readFile(file, buf, amt, offset);
 }
 
 fn branchSync(file: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_FSYNC;
     const br = File.of(file).target.branch;
     if (br.isPoisoned()) return c.SQLITE_IOERR_FSYNC;
     br.endRollbackWindow();
@@ -406,6 +437,7 @@ fn branchSync(file: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
 }
 
 fn branchFileSize(file: [*c]c.sqlite3_file, size: [*c]c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_FSTAT;
     if (File.of(file).target.branch.isPoisoned()) return c.SQLITE_IOERR_FSTAT;
     return xFileSize(file, size);
 }
@@ -422,7 +454,12 @@ fn xSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
     return c.SQLITE_OK; // nothing is durable: a branch lives in memory
 }
 
-fn xFileSize(file: [*c]c.sqlite3_file, size: [*c]c.sqlite3_int64) callconv(.c) c_int {
+fn snapshotFileSize(file: [*c]c.sqlite3_file, size: [*c]c.sqlite3_int64) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR_FSTAT;
+    return xFileSize(file, size);
+}
+
+fn xFileSize(file: [*c]c.sqlite3_file, size: [*c]c.sqlite3_int64) c_int {
     const f = File.of(file);
     const bounds = switch (f.kind) {
         .branch => f.target.branch.overlay.bounds(),
@@ -448,6 +485,7 @@ fn xCheckReservedLock(_: [*c]c.sqlite3_file, res: [*c]c_int) callconv(.c) c_int 
 }
 
 fn xFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv(.c) c_int {
+    if (inherited(File.of(file))) return c.SQLITE_IOERR;
     switch (op) {
         c.SQLITE_FCNTL_VFSNAME => {
             const out: *[*c]u8 = @ptrCast(@alignCast(arg.?));

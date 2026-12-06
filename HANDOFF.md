@@ -18,95 +18,83 @@ only between write transactions; merge not needed, diff needed.
 - VFS (current; task prompt given 2026-12-03, steps 0-7 with review stops after
   0, 2, 4, 6, 7): SQLite build, VFS, C API `include/ramus.h`, tests 1-11
   against stock SQLite, end-to-end benchmark on macOS, stop-criteria verdict
-  S1-S4. Out of scope: Python, xFetch/mmap, WAL/shm, multi-process, delta
-  export, row-level diff API, BATCH_ATOMIC_WRITE, running Linux-only cases.
+  S1-S4. Out of scope: Python, xFetch/mmap, WAL/shm, multi-process
+  sharing of branches (only the step-5 addendum: processes on one base, fork
+  child refusal), delta export, row-level diff, running Linux-only cases.
 
-## Current state (verified 2026-12-03)
-Zig 0.17.1 (pinned exactly: `build.zig` rejects any other version; source of
-truth is `minimum_zig_version` in `build.zig.zon`), macOS 26 / Apple A18 Pro,
-8 GiB, APFS. Page table commits: `0ddd507`, `9c981c7`, `7acd53e`, `0420133`,
-`23ef9b2`. VFS phase:
-- step 0 (review only, no commit): API check, picks, flags, layout agreed.
+## Current state (verified 2026-12-06)
+Zig 0.17.1 (pinned: `build.zig` rejects others; source `build.zig.zon`),
+macOS 26 / Apple A18 Pro, 8 GiB, APFS. Page table: `0ddd507`..`23ef9b2`. VFS:
+- step 0 (review only): API, picks, flags, layout agreed.
 - step 1 `3a8a0c7`: SQLite 3.54.1 amalgamation pinned in `build.zig.zon`
-  (SHA3-256 checked, unpacked into gitignored `zig-pkg/`), bound with
-  `addTranslateC`; "ramus" VFS registered via `SQLITE_EXTRA_INIT`, never
-  default; test 1 (`smoke.zig`, strict C99 `tests/c_api_test.c`).
-- step 2 `3666323`: read path. `src/ramus.zig` (Zig API, base identity
-  re-checked at every connection open), `src/registry.zig` (names
-  `/ramus/<db>/b|s<id>`), `src/vfs.zig` (`readView`), `src/os.c`. Tests 2, 7;
-  `bench/vfs_read_bench.zig`.
-- step 3 `95561fe`: write path (whole aligned pages only), pragma refusals on
-  branches (L4), `Branch.snapshot`, `Snapshot.flatten` (L23). Tests 3 and 6:
-  `differential_test.zig` with `sqlgen.zig` and the ddmin `minimize.zig`
-  (scope L22; mutation-checked).
-- step 4 `a9a3a85`: forks, full C API, diff, per-branch memory limit;
-  tests 4, 5, 9, 11. Details in "Step 4". Review stop: API review pending.
+  (SHA3-256, unpacked into gitignored `zig-pkg/`), "ramus" VFS registered via
+  `SQLITE_EXTRA_INIT`, never default; test 1 (`tests/c_api_test.c`, C99).
+- step 2 `3666323`: read path (`src/ramus.zig`, `registry.zig`, `vfs.zig`,
+  `os.c`); tests 2, 7; `bench/vfs_read_bench.zig`.
+- step 3 `95561fe`: write path, pragma refusals (L4), `Branch.snapshot`,
+  `Snapshot.flatten` (L23); tests 3, 6 (`differential_test.zig`, `sqlgen.zig`,
+  ddmin `minimize.zig`, scope L22).
+- step 4 `a9a3a85`: forks, full C API (`RAMUS_CORRUPT = 6`), diff
+  (`src/diff.zig`, L27; `bench/results/vfs/diff-Darwin-arm64.*`), per-branch
+  memory limit (refusal = SQLITE_FULL + rollback window; poisoned branch;
+  L24, L25, L29); fork guard `sqlite3_txn_state` only (evidence for
+  docs/vfs.md: 1,850/1,850 sampled non-WRITE points byte-identical); Debug
+  owner check (L28); tests 4, 5, 9, 11 (`fork_test.zig` with freelist-aware
+  compare L30, `diff_test.zig`, `limit_test.zig`). The step-4 API review was
+  approved by the user, before step 5.
+- step 5 (this commit, `VFS step 5: ...`): tests 8 and 10 and the
+  multi-process addendum. Details in "Step 5". Review stop: pending.
 
-## Step 4 (2026-12-03)
-- C API complete: `ramus_branch_fork`, `ramus_branch_set_limit`,
-  `ramus_branch_stats` (struct `ramus_branch_usage`), `ramus_diff`,
-  `ramus_diff_tables`; `ramus_snapshot_branch` / `_fork` take
-  `const ramus_branch_options *` (NULL = defaults); `ramus_stats` adds
-  `branch_owned_bytes`, `poisoned_branches`; `RAMUS_CORRUPT = 6`.
-- Fork guard: `sqlite3_txn_state` only (evidence for docs/vfs.md, step 7:
-  1,850/1,850 sampled non-WRITE points byte-identical to the oracle's file; a
-  PHASETWO dirty flag stayed set after 235/609 ROLLBACKs, 30 x 1000).
-- Debug-only owner-thread check (L28).
-- Memory limit (`Branch.vfsWrite`): only new pages count (`Overlay.owns`,
-  approved); thread-local allocation estimate, exact re-measure before
-  refusing; refusal = SQLITE_FULL, opens a rollback window ended by
-  `FCNTL_SYNC` (sent in every `synchronous` mode), xSync, `COMMIT_PHASETWO`
-  or xClose; inside it an unchanged rewrite of an unowned page is a no-op; a
-  failing write inside it poisons the branch (RAMUS_CORRUPT; OOM coverage in
-  step 5). Scope/overshoot L24, poisoned L25, SQLite facts L29.
-- Diff (`src/diff.zig`): `pages` = exactly the bytes-differ pages of the
-  flattened files; `tables` = dbstat on both sides + freelist + ptrmap;
-  header-only page-1 changes are "other" (L27).
-- Tests: `fork_test.zig` (test 4 + 11: random trees, an oracle per branch,
-  files compared freelist-aware, L30; depth-100 chain; isolation; Busy;
-  ROLLBACK page count; db on `testing.allocator`), `diff_test.zig` (test 5),
-  `limit_test.zig` (differential under random limits, all `synchronous`
-  modes, targeted cases, owner check); test 9 = read/pragma/busy tests + new
-  Busy cases. `Env.deinit` asserts zero overlay bytes.
-- Results: `bench/results/vfs/diff-Darwin-arm64.{txt,json}`: on
-  european_football_2 (598 MB) `ramus_diff` 0.06 ms, `ramus_diff_tables`
-  316 ms, about two dbstat scans (L27). Interior-page walker proposed, not
-  built. Limit differential (test-long, 40 x 1500): 1,557 refusals, 3 ROLLBACK
-  TO escalations, 121 refused COMMITs, 5 RELEASE quirks; max overshoot 23,872 B.
-- test-long found L30 (free pages differ after a rolled-back spill; two
-  plain unix connections differ the same way): 2 of 447 branches, rest exact.
+## Step 5 (2026-12-06)
+- Processes: `Db.pid`; `Db.checkProcess` in every Zig/C entry point; the VFS
+  refuses inherited connections (`inherited()` in `vfs.zig`); registry
+  `pthread_atfork` (mutex held across fork; child gets new pid + nonce).
+  Names `/ramus/<nonce:016x>/<db>/<b|s><id>`, nonce from `getentropy`
+  (`ramus_os_random`). Guard cost not measurable (L31) -> implemented.
+- API changes vs the approved step-4 API (in `ramus.h`): fork child ->
+  RAMUS_MISUSE; `ramus_branch_set_limit` and `ramus_branch_stats` return
+  RAMUS_CORRUPT on a poisoned branch (stats still fills `*out`); names carry
+  the nonce; `ramus_db_close` may race with the last releases (L35); Zig
+  `Branch.setLimit` returns `Error!void`; `Branch.fork` no longer changes the
+  accounting when it fails.
+- Tests: `thread_test.zig` (8), `oom_test.zig` (10), `process_test.zig`
+  (posix_spawn helper `src/mp_helper.zig` x4, chmod 444, fork child 24
+  checks, foreign names), `fault.zig`, `proc.c`. Guards mutation-checked.
+- Findings: SQLite turns IOERR_NOMEM into SQLITE_NOMEM (L34); OOM in an
+  ordinary ROLLBACK's replay never poisoned (needs no new page; 2164 armed,
+  9 hit); poison only after a refusal (1 of 1596, pinned in `test`, L25);
+  `PRAGMA auto_vacuum` survives a refusal via `nextAutovac` (L29).
 
-Build steps (numbers at step 4):
-- `zig build test`: 58 Zig tests (+1 skipped: the >1 GiB base) + the C API
-  test, ~1m45s Debug. A passing run's stderr is labelled "failed command" by
+Build steps (numbers at step 5):
+- `zig build test`: 71 Zig tests (+1 skipped: the >1 GiB base) + the C API
+  test, ~2 min Debug. A passing run's stderr is labelled "failed command" by
   the build runner although the step succeeds (check the exit status).
 - `zig build test-long`: model 40 x 2500, SQL 60 x 2000 (parallel seeds), fork
-  trees 20 x 3000, limit 40 x 1500, 1.15 GB base (generated once into
-  `.zig-cache/ramus-fixtures/`). 26 min Debug (step 4: all pass).
-- `zig build test-tsan`: `threads:` tests under TSan (L21); ~3 min.
+  trees 20 x 3000, limit 40 x 1500, OOM full sweeps and 40 x 1500 poison
+  seeds, threads x800, 1.15 GB base (generated once into
+  `.zig-cache/ramus-fixtures/`). 37 min Debug (step 5: all pass).
+- `zig build test-tsan`: page-table and VFS thread tests under TSan (L21),
+  no suppressions; ~4 min.
 - `zig build test-soak`: SQL 150 x 3000. Options: `-Dtest-filter=TEXT`,
   `-Dsql-seed=N` (also fork trees), `-Dsql-seeds`, `-Dsql-ops`.
 - `zig build lib` / `install`: `libramus.a`, headers,
-  `zig-out/bin/{pagetable_bench,vfs_read_bench,diff_bench}`.
+  `zig-out/bin/{pagetable_bench,vfs_read_bench,diff_bench}`. The tests also
+  build `mp_helper` (not installed).
 
 ## Design decisions (agreed with the user)
 Page table: see `docs/pagetable.md` (64-way radix tree, OOM-atomic,
 single-owner `Overlay`, sharing only via `Snapshot`; `truncate` also grows).
 VFS (step 0 review, 2026-12-03):
 - SQLite flags: `THREADSAFE=2`, `ENABLE_DBSTAT_VTAB`, `DEFAULT_MEMSTATUS=0`,
-  `DQS=0`, `OMIT_SHARED_CACHE`, `EXTRA_INIT=ramus_extra_init`; `SQLITE_DEBUG`
-  only in Debug test builds. Memory status is turned on with
-  `sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1)` only in benchmark memory runs,
-  for all methods alike. UBSan (Zig Debug default for C): report, never disable.
-- `ramus_snapshot` is ref-counted (connections and ATTACHes hold one; the
-  tree is freed with the last). Its name is `file:/ramus/...?vfs=ramus&mode=ro`.
-- Allocator: libc malloc (same as SQLite) by default for all handles and
-  overlays; overlay pages/nodes go through the atomic `Counting`
-  (`Db.stats().overlay_bytes`). Tests inject `std.testing.allocator`.
-- Step 4 (user, 2026-12-03): fork guard `sqlite3_txn_state` only; memory
-  limit per branch with `owns()`, content compare only on the refusal path,
-  exact re-measure, poisoned -> RAMUS_CORRUPT, limit tests compare logical
-  state.
+  `DQS=0`, `OMIT_SHARED_CACHE`, `EXTRA_INIT`; `SQLITE_DEBUG` only in Debug
+  tests; MEMSTATUS only in benchmark memory runs. UBSan: report, never disable.
+- Snapshots ref-counted (connections and ATTACHes hold one). Allocator:
+  libc malloc by default; overlay bytes via atomic `Counting`.
+- Step 4 (user): fork guard `sqlite3_txn_state` only; limit per branch with
+  `owns()`, exact re-measure, poisoned -> RAMUS_CORRUPT. API approved.
+- Processes (step-5 prompt): nobody writes the base, `chmod 444`
+  recommended, rename safe, in-place writes detected best-effort; fork child
+  -> RAMUS_MISUSE; branches leave a process only via `ramus_flatten`.
 - Benchmark data: BIRD dev set `bird_data/dev_20240627/` (gitignored):
   superhero, formula_1, codebase_community, european_football_2 (L18);
   `card_games` copy (WAL) = "reject a WAL base" fixture. Caps: 4 GiB memory,
@@ -114,16 +102,13 @@ VFS (step 0 review, 2026-12-03):
   system-wide memory delta next to `phys_footprint`; flag runs where
   compressions/swapouts changed.
 
-Known limitations: `LIMITATIONS.md` L1-L30 (VFS: L18-L23 data, base, TSan,
-test scope, flatten; step 4: L24 limit scope, L25 poisoned branch, L26 WAL
-idea, L27 diff_tables cost, L28 owner check, L29 SQLITE_FULL, L30 freelist
-leftovers).
+Known limitations: `LIMITATIONS.md` L1-L35 (step 5: L31 fork child, L32
+process-local names, L33 no transfer between processes, L34 NOMEM, L35).
 
 ## Earlier benchmarks
-Page table (step 4, L3, L15-L17): `docs/pagetable.md`. Read microbenchmark
-(VFS step 2): `bench/results/README.md`; ramus_empty vs unix_excl 0.85-1.13x
-(noise), unix_mmap 2.2-3x faster on lookups (xFetch candidate, step 6),
-unix_normal 3-4.5x slower (hence the S4 baseline uses exclusive locking).
+Page table: `docs/pagetable.md` (L3, L15-L17). Read microbenchmark (VFS step
+2, `bench/results/README.md`): ramus_empty vs unix_excl 0.85-1.13x (noise),
+unix_mmap 2.2-3x faster on lookups (xFetch candidate, step 6).
 
 ## Stop criteria and verdict rule (task prompt; rule fixed 2026-12-03, before any step-6 numbers)
 Verdict table in the final report and here: criterion | measured | threshold |
@@ -155,9 +140,11 @@ after numbers exist; a disagreement with a threshold is stated separately.
   fork replaces the page.
 
 ## Next
-Stop after step 4: API review by the user. Then step 5 (tests 8 and 10:
-multithreading under TSan, OOM with a failing allocator, including an
-allocation failing during the journal replay -> poisoned branch).
-Linux stage (agreed): after step 6, not before. Machine, rules and commands:
-`bench/linux/README.md`, setup `bench/linux/setup.sh` (prepared, not run).
-Follow-ups elsewhere: Linux re-run of benchmarks and TSan (L2, L3).
+Stop after step 5: review by the user. Then step 6 (benchmark) under the
+step-6 addendum of the step-5 session prompt: plan first, wait for OK;
+S1-S4 fixed; A1-A3 (BIRD-RL training step, fork-per-step search, BIRD-CRITIC
+overlay sizes) evidence only; A4 rules (xFetch if mmap > 15% faster; fast
+diff_tables if p50 > 10% of a writing rollout); default `cache_size`; BIRD
+train (Donor) Linux-only, never on the Mac; read BIRD-RL and CPython
+`shutil.copyfile` first. Linux stage after step 6 (`bench/linux/README.md`,
+`setup.sh` prepared, not run; re-run benchmarks and TSan there, L2, L3).

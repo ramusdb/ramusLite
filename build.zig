@@ -39,6 +39,18 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "test / test-long / test-soak: run only tests whose name contains this text");
     const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
 
+    // Helper executable for the multi-process tests (src/vfs_tests/
+    // process_test.zig), started with posix_spawn; its path reaches the tests
+    // as test_options.mp_helper.
+    const helper_mod = b.createModule(.{
+        .root_source_file = b.path("src/mp_helper.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addSqlite(b, helper_mod, false);
+    const mp_helper = b.addExecutable(.{ .name = "mp_helper", .root_module = helper_mod }).getEmittedBin();
+
     const fast = addTests(b, .{
         .target = target,
         .optimize = optimize,
@@ -48,6 +60,7 @@ pub fn build(b: *std.Build) void {
         .ops = ops orelse 300,
         .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 15, .ops = sql_ops orelse 400 },
         .filters = filters,
+        .mp_helper = mp_helper,
     });
     const test_step = b.step("test", "Run the fast test suite");
     test_step.dependOn(&fast.step);
@@ -83,6 +96,7 @@ pub fn build(b: *std.Build) void {
         .ops = ops orelse 2500,
         .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 60, .ops = sql_ops orelse 2000 },
         .filters = filters,
+        .mp_helper = mp_helper,
     });
     b.step("test-long", "Run the full seeded model runs and full-size tests (minutes in Debug)").dependOn(&long.step);
 
@@ -96,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .ops = ops orelse 2500,
         .sql = .{ .seed = sql_seed, .seeds = sql_seeds orelse 150, .ops = sql_ops orelse 3000 },
         .filters = filters,
+        .mp_helper = mp_helper,
     });
     b.step("test-soak", "test-long with the SQL differential test at 150 seeds x 3000 statements (overnight)").dependOn(&soak.step);
 
@@ -112,6 +127,7 @@ pub fn build(b: *std.Build) void {
         .sql = .{ .seed = null, .seeds = 0, .ops = 0 },
         .sanitize_thread = true,
         .filters = &.{"threads:"},
+        .mp_helper = mp_helper,
     });
     b.step("test-tsan", "Run the multithreaded tests under ThreadSanitizer").dependOn(&tsan.step);
 
@@ -198,6 +214,7 @@ const TestConfig = struct {
     sql: struct { seed: ?u64, seeds: u64, ops: usize },
     sanitize_thread: bool = false,
     filters: []const []const u8 = &.{},
+    mp_helper: std.Build.LazyPath,
 };
 
 fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
@@ -218,6 +235,7 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
     // the TSan step checks SQLite's production code paths.
     const sqlite_debug = cfg.optimize == .debug and !cfg.sanitize_thread;
     options.addOption(bool, "sqlite_debug", sqlite_debug);
+    options.addOptionPath("mp_helper", cfg.mp_helper);
     const module = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = cfg.target,
@@ -230,6 +248,8 @@ fn addTests(b: *std.Build, cfg: TestConfig) *std.Build.Step.Run {
         .link_libc = true,
     });
     addSqlite(b, module, sqlite_debug);
+    // posix_spawn / waitpid / fork for the multi-process tests.
+    module.addCSourceFile(.{ .file = b.path("src/vfs_tests/proc.c"), .flags = &.{ "-Wall", "-Wextra", "-Werror" } });
     module.addOptions("test_options", options);
     const tests = b.addTest(.{ .root_module = module, .filters = cfg.filters });
     const run = b.addRunArtifact(tests);
